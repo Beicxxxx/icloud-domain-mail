@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv venv
+      - run: uv pip install -e . pytest ruff
+      - run: uv run --no-sync ruff check src tests
+      - run: uv run --no-sync pytest -q
+
+  e2e:
+    name: end-to-end (Dovecot IMAP + SMTP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y dovecot-imapd
+      - run: uv venv && uv pip install -e . pytest aiosmtpd
+      - name: Run all tests as root (Dovecot drops privileges)
+        run: sudo -E "$PWD/.venv/bin/pytest" -q -rs
