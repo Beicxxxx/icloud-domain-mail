@@ -145,6 +145,9 @@ def mailserver():
         pytest.skip("dovecot is not installed")
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         pytest.skip("the Dovecot fixture needs root")
+    version = subprocess.run(["dovecot", "--version"], capture_output=True, text=True).stdout.strip()
+    if not version.startswith("2.3"):
+        pytest.skip(f"the test server config needs Dovecot 2.3 (found {version or 'unknown'})")
     pytest.importorskip("aiosmtpd")
     from aiosmtpd.controller import Controller
 

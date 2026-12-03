@@ -29,7 +29,8 @@ jobs:
 
   e2e:
     name: end-to-end (Dovecot IMAP + SMTP)
-    runs-on: ubuntu-latest
+    # The test server config uses Dovecot 2.3 syntax; ubuntu-24.04 ships 2.3.21.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
