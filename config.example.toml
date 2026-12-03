@@ -1,0 +1,45 @@
+# icloud-domain-mail configuration
+#
+# Location (print it with `icloud-domain-mail config-path`):
+#   Windows: %APPDATA%\icloud-domain-mail\config.toml
+#   macOS / Linux: ~/.config/icloud-domain-mail/config.toml
+# Or point ICLOUD_DOMAIN_MAIL_CONFIG at any file.
+
+# The address you sign in with. iCloud's IMAP/SMTP servers expect your
+# primary @icloud.com (or @me.com) address here, not a custom-domain alias.
+login = "yourname@icloud.com"
+
+# Who your mail is from. The first entry is the default; any other entry can
+# be chosen per message. Addresses not listed here are refused.
+# Each must be an address set up under iCloud+ > Custom Email Domain or an alias.
+senders = [
+  "Your Name <you@yourdomain.com>",
+  # "you@icloud.com",
+]
+
+# The app-specific password is NOT stored in this file. Pick one:
+#   1. (recommended) run `icloud-domain-mail set-password` once; it goes into
+#      Windows Credential Manager / macOS Keychain / Secret Service.
+#   2. password_command = "op read op://Private/iCloud Mail/password"
+#   3. password_env = "MY_ICLOUD_PASSWORD"   (or set ICLOUD_APP_PASSWORD)
+
+[attachments]
+# Only files inside these folders can be attached to outgoing mail.
+# Leave empty to disable local attachments entirely.
+roots = ['D:\Applications\CV']
+# Where save_attachment writes incoming attachments.
+download_dir = 'D:\Applications\Mail attachments'
+
+[send]
+# Off by default: the assistant can only save drafts, which you send from
+# Apple Mail. When off, the send tools are not even shown to the assistant.
+enabled = false
+# When enabled: optional allow-list of recipients ("@domain" also matches subdomains).
+allow_recipients = []
+# Maximum messages sent per day by this server.
+max_per_day = 20
+
+# [server]
+# imap_host = "imap.mail.me.com"
+# smtp_host = "smtp.mail.me.com"
+# save_sent_copy = true   # file a copy in Sent Messages after sending; set false if you see duplicates
