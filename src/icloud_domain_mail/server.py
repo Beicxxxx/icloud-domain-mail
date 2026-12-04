@@ -27,6 +27,7 @@ from .sandbox import SandboxError
 from .service import MailService
 
 log = logging.getLogger(APP_NAME)
+audit = logging.getLogger(f"{APP_NAME}.audit")
 
 INSTRUCTIONS = """\
 Access to the user's iCloud Mail, sending as their own custom-domain address.
@@ -81,8 +82,9 @@ def tool(title: str, annotations: ToolAnnotations) -> Callable[[F], F]:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
-                return fn(*args, **kwargs)
+                result = fn(*args, **kwargs)
             except ToolError:
+                audit.info("tool %s error", fn.__name__)
                 raise
             except (
                 ConfigError,
@@ -95,7 +97,10 @@ def tool(title: str, annotations: ToolAnnotations) -> Callable[[F], F]:
                 smtplib.SMTPException,
                 KeyError,
             ) as e:
+                audit.info("tool %s error", fn.__name__)
                 raise ToolError(_describe(e)) from e
+            audit.info("tool %s ok", fn.__name__)
+            return result
 
         ann = annotations.model_copy(update={"title": title})
         mcp.tool(annotations=ann)(wrapper)
@@ -377,8 +382,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     parser.add_argument("--config", type=Path, help=f"config file (default: {default_config_path()})")
     parser.add_argument(
-        "command", nargs="?", default="serve", choices=["serve", "set-password", "check", "config-path"]
+        "command",
+        nargs="?",
+        default="serve",
+        choices=["serve", "serve-http", "revoke-tokens", "set-password", "check", "config-path"],
     )
+    parser.add_argument("--host", default="127.0.0.1", help="serve-http: listen address (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8787, help="serve-http: port (default 8787)")
     args = parser.parse_args(argv)
     _config_path = args.config
     if args.command == "config-path":
@@ -388,6 +398,21 @@ def main(argv: list[str] | None = None) -> None:
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
         hide_send_tools_unless_enabled()
         mcp.run()
+        return
+    if args.command in ("serve-http", "revoke-tokens"):
+        from .remote_server import revoke_tokens, serve_http
+
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
+        try:
+            settings = load_settings(args.config)
+            if args.command == "revoke-tokens":
+                revoke_tokens(args.config, settings)
+                print("all tokens revoked")
+            else:
+                serve_http(args.config, settings, args.host, args.port)
+        except ConfigError as e:
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(2)
         return
     try:
         settings = load_settings(args.config)
