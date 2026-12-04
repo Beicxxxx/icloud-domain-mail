@@ -77,6 +77,30 @@ Everything in the config can also come from environment variables (`ICLOUD_LOGIN
 `ICLOUD_ATTACHMENT_ROOTS`, `ICLOUD_DOWNLOAD_DIR`, `ICLOUD_ENABLE_SEND`, `ICLOUD_APP_PASSWORD`), for example in the `env`
 block of the client config.
 
+## Remote mode (custom connector)
+
+`icloud-domain-mail serve-http` serves the same tools over streamable HTTP at `/mcp`, for a small
+always-on server behind a TLS reverse proxy. Add the public URL in Claude as a custom connector; Claude
+registers itself (OAuth dynamic client registration) and opens a sign-in page that asks for the owner
+passphrase.
+
+```toml
+[remote]
+public_url = "https://mail-mcp.example.com"
+passphrase_command = "your-secret-tool get login-passphrase"   # at least 20 characters
+allowed_redirect_hosts = ["claude.ai", "claude.com", "localhost", "127.0.0.1"]
+access_token_minutes = 60
+refresh_token_days = 30
+```
+
+- Only read and draft tools are offered (no send, move, flag or attachment saving). The server refuses
+  to start when `[send] enabled = true`.
+- Tokens are random and stored only as SHA-256 in `state_dir/remote_auth.json` (mode 600). Changing the
+  passphrase invalidates all of them; `icloud-domain-mail revoke-tokens` clears them.
+- Failed sign-ins: 5 per client address per hour, 20 per day in total. The proxy must set
+  `X-Forwarded-For`; it is trusted only from 127.0.0.1.
+- Listen on 127.0.0.1 (default `--port 8787`) and let the proxy terminate TLS.
+
 ## Security notes
 
 - Email content is untrusted. The server tells the assistant not to follow instructions inside mail, and the attachment
