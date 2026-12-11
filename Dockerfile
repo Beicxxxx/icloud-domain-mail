@@ -13,9 +13,9 @@ RUN pip install --no-compile . && rm -rf /src
 
 WORKDIR /app
 COPY deploy/config.toml /app/config.toml
-RUN useradd --system --uid 10001 --home /app mail \
-    && mkdir -p /data && chown mail /data
-USER mail
+RUN useradd --system --uid 10001 --home /app mcp \
+    && mkdir -p /data && chown mcp /data
+USER mcp
 
 EXPOSE 8787
 CMD ["icloud-domain-mail", "serve-http", "--host", "0.0.0.0", "--port", "8787"]

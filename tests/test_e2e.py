@@ -368,7 +368,7 @@ def test_create_folder_then_move_into_it(mailserver, svc):
     assert svc.create_folder("Applications 2027")["created"] is False
     msg = svc.search("INBOX", subject="file me")["messages"][0]
     svc.move(msg["id"], "Applications 2027")
-    assert svc.search("Applications 2027", subject="file me")["count"] == 1
+    assert svc.search("Applications 2027", subject="file me")["total_matches"] == 1
 
 
 def test_send_with_upload_and_smtp_check(mailserver):
