@@ -40,3 +40,20 @@ jobs:
       - run: uv venv && uv pip install -e . pytest aiosmtpd
       - name: Run all tests as root (Dovecot drops privileges)
         run: sudo -E "$PWD/.venv/bin/pytest" -q -rs
+
+  docker:
+    name: container image builds and serves /healthz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t icloud-domain-mail .
+      - name: Start with dummy secrets and probe
+        run: |
+          docker run -d --name mailmcp -p 8787:8787 \
+            -e ICLOUD_LOGIN=test@icloud.com -e ICLOUD_APP_PASSWORD=dummy \
+            -e ICLOUD_REMOTE_PASSPHRASE=a-long-test-passphrase-1234 \
+            -e ICLOUD_REMOTE_PUBLIC_URL=https://mail.example.dev icloud-domain-mail
+          for i in $(seq 1 20); do curl -fs localhost:8787/healthz && break; sleep 1; done
+          curl -fs -H 'Host: mail.example.dev' localhost:8787/.well-known/oauth-authorization-server
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: mail.example.dev' -X POST localhost:8787/mcp)" = 401
+          docker logs mailmcp

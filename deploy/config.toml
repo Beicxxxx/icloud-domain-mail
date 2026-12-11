@@ -1,0 +1,27 @@
+# Config baked into the container image. It holds no secrets: every secret comes from the
+# hosting platform's secret store as an environment variable.
+#
+# Required secrets (e.g. `fly secrets set ...`):
+#   ICLOUD_LOGIN               your primary @icloud.com address (IMAP/SMTP login)
+#   ICLOUD_FROM                default sender, e.g. "Beichen Li <me@beichen.li>"
+#   ICLOUD_APP_PASSWORD        the app-specific password from account.apple.com
+#   ICLOUD_REMOTE_PASSPHRASE   owner passphrase for the connector sign-in page (20+ characters)
+#   ICLOUD_REMOTE_PUBLIC_URL   e.g. https://your-app.fly.dev
+# Optional:
+#   ICLOUD_ENABLE_SEND=true and ICLOUD_REMOTE_ALLOW_SEND=true   turn sending on (both needed)
+
+state_dir = "/data"          # OAuth token hashes and the send ledger; a persistent volume
+password_env = "ICLOUD_APP_PASSWORD"
+
+[send]
+enabled = false              # ICLOUD_ENABLE_SEND overrides this
+allow_recipients = []        # e.g. ["@monash.edu", "friend@example.com"]; empty = anyone
+max_per_day = 20
+
+[remote]
+passphrase_env = "ICLOUD_REMOTE_PASSPHRASE"
+allow_organize = true        # move, flag, create folders
+allow_send = false           # ICLOUD_REMOTE_ALLOW_SEND overrides this
+client_ip_header = "Fly-Client-IP"
+access_token_minutes = 60
+refresh_token_days = 30

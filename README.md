@@ -42,7 +42,9 @@ It took ideas from a review of existing projects:
 | `save_attachment` | Save one attachment into your download folder | Writes a local file |
 | `create_draft` / `draft_reply` | Save a new message or a threaded reply to Drafts | Adds a draft |
 | `update_draft` | Replace a draft with a new version | Replaces a draft |
+| `get_attachment` | Return one attachment's content (text, or base64 up to 10 MB) | No |
 | `move_message`, `set_flags` | Move (e.g. to archive/trash); read/flagged | Yes |
+| `create_folder` | Create a folder | Adds a folder |
 | `send_message`, `send_reply`, `send_draft` | Send mail. **Only listed when `[send] enabled = true`** | Sends mail |
 
 ## Setup
@@ -58,7 +60,7 @@ It took ideas from a review of existing projects:
 4. Store the password in the system keyring, then check the connection (nothing is sent):
    ```
    icloud-domain-mail set-password
-   icloud-domain-mail check
+   icloud-domain-mail check          # add --smtp to also test the SMTP login (still sends nothing)
    ```
 5. Add it to your client.
    - **Claude Code:** `claude mcp add icloud-mail -- icloud-domain-mail`
@@ -93,12 +95,20 @@ access_token_minutes = 60
 refresh_token_days = 30
 ```
 
-- Only read and draft tools are offered (no send, move, flag or attachment saving). The server refuses
-  to start when `[send] enabled = true`.
+- Read and draft tools, plus `get_attachment` (returns the bytes; no file on the server). Drafts and sends
+  take `uploads` (base64 files) because a remote server has no access to your local files.
+- `allow_organize = true` adds `move_message`, `set_flags`, `create_folder`.
+- `allow_send = true` adds the send tools. It also needs `[send] enabled = true`, and the server refuses to
+  start when sending is enabled without it. The allow-list, daily cap and idempotency keys still apply.
+- `passphrase_env` reads the passphrase from an environment variable instead of `passphrase_command`.
+- Behind a platform proxy that sets the caller's IP in a header (Fly.io: `Fly-Client-IP`), set
+  `client_ip_header` so the sign-in rate limit is per caller.
+- Ready-made container: `Dockerfile`, `fly.toml`, `deploy/config.toml`. Step-by-step guide in Chinese:
+  [docs/DEPLOY.zh.md](docs/DEPLOY.zh.md).
 - Tokens are random and stored only as SHA-256 in `state_dir/remote_auth.json` (mode 600). Changing the
   passphrase invalidates all of them; `icloud-domain-mail revoke-tokens` clears them.
 - Failed sign-ins: 5 per client address per hour, 20 per day in total. The proxy must set
-  `X-Forwarded-For`; it is trusted only from 127.0.0.1.
+  `X-Forwarded-For` (trusted only from 127.0.0.1) unless `client_ip_header` is set.
 - Listen on 127.0.0.1 (default `--port 8787`) and let the proxy terminate TLS.
 
 ## Security notes
