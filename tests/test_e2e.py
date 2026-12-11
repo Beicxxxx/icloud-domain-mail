@@ -326,3 +326,70 @@ def test_mcp_tools_end_to_end(mailserver, monkeypatch):
         asyncio.run(server.mcp.call_tool("get_message", {"id": "nonsense"}))
     with pytest.raises(ToolError, match="sending is disabled"):
         asyncio.run(server.mcp.call_tool("send_message", {"to": ["a@b.c"], "subject": "s", "body": "b"}))
+
+
+# -- remote-friendly tools: inline uploads, get_attachment, folders, SMTP check ----------
+def test_uploads_round_trip_through_get_attachment(mailserver, svc):
+    import base64
+
+    pdf = b"%PDF-1.4 uploaded cv"
+    out = svc.create_draft(
+        to=["x@example.com"],
+        subject="upload round trip",
+        body="see attached",
+        uploads=[
+            {"filename": "cv.pdf", "content_base64": base64.b64encode(pdf).decode()},
+            {"filename": "notes.txt", "content_base64": base64.b64encode("你好".encode()).decode()},
+        ],
+    )
+    assert out["attachments"] == ["cv.pdf", "notes.txt"]
+    draft = svc.search("drafts", subject="upload round trip")["messages"][0]
+    parts = {a["filename"]: a["part"] for a in svc.get_message(draft["id"])["attachments"]}
+    got = svc.get_attachment(draft["id"], parts["cv.pdf"])
+    assert got["content_type"] == "application/pdf"
+    assert base64.b64decode(got["content_base64"]) == pdf
+    txt = svc.get_attachment(draft["id"], parts["notes.txt"])
+    assert txt["text"] == "你好"
+    small = svc.get_attachment(draft["id"], parts["cv.pdf"], max_bytes=5)
+    assert "error" in small and "content_base64" not in small
+
+
+def test_bad_upload_is_refused(svc):
+    with pytest.raises(ValueError, match="base64"):
+        svc.create_draft(
+            to=["x@example.com"], subject="s", body="b", uploads=[{"filename": "a", "content_base64": "!!"}]
+        )
+
+
+def test_create_folder_then_move_into_it(mailserver, svc):
+    raw, _ = incoming("file me", sender="a@example.com", body="x")
+    mailserver.deliver(raw)
+    assert svc.create_folder("Applications 2027")["created"] is True
+    assert svc.create_folder("Applications 2027")["created"] is False
+    msg = svc.search("INBOX", subject="file me")["messages"][0]
+    svc.move(msg["id"], "Applications 2027")
+    assert svc.search("Applications 2027", subject="file me")["count"] == 1
+
+
+def test_send_with_upload_and_smtp_check(mailserver):
+    import base64
+
+    from icloud_domain_mail import secrets
+    from icloud_domain_mail.smtp import check_login
+
+    settings = mailserver.settings(
+        send=SendPolicy(enabled=True, max_per_day=5), state_dir=mailserver.root / "state-upload"
+    )
+    before = len(mailserver.received)
+    check_login(settings, secrets.get_password(settings))
+    assert len(mailserver.received) == before  # the check sends nothing
+    svc = MailService(settings)
+    svc.send_message(
+        to=["friend@example.com"],
+        subject="with upload",
+        body="hi",
+        uploads=[{"filename": "a.txt", "content_base64": base64.b64encode(b"data").decode()}],
+    )
+    sent = parse(mailserver.received[-1][2])
+    names = [p.get_filename() for p in sent.iter_attachments()]
+    assert names == ["a.txt"]

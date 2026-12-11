@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Remote mode can offer the full mailbox: `allow_organize` (move, flags, `create_folder`) and `allow_send`
+(send tools; also needs `[send] enabled`). New `get_attachment` returns attachment content, and drafts and
+sends take `uploads` (base64 files), so nothing depends on the server's disk. `passphrase_env`,
+`client_ip_header` and `ICLOUD_REMOTE_*` environment overrides for containers. `check --smtp` tests the
+SMTP login without sending. Dockerfile, fly.toml and a Chinese deployment guide.
+
 ## 0.2.0 (unreleased)
 
 Remote mode (`serve-http`): streamable HTTP behind a single-owner OAuth login, so Claude on the web,

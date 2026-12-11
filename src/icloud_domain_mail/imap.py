@@ -297,6 +297,12 @@ class ImapSession:
         else:
             self.conn.expunge()
 
+    def create_folder(self, name: str) -> None:
+        assert self.conn is not None
+        typ, data = self.conn.create(quote_folder(name))
+        self._ok(typ, data, f"CREATE {name}")
+        self._folders = None
+
     def delete_uid(self, uid: int) -> None:
         """Permanently remove one message from the selected folder (used for replaced drafts)."""
         assert self.conn is not None

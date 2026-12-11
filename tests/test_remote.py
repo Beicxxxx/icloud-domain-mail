@@ -214,3 +214,106 @@ def test_remote_refuses_send_enabled(tmp_path):
 
     with pytest.raises(ConfigError):
         build_app(cfg, load_settings(cfg))
+
+
+# -- organise / send flags, environment config, platform client-IP header -------------
+def _app(tmp_path, remote_extra="", top_extra="", **provider_kw):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'login = "a@icloud.com"\nstate_dir = "{tmp_path.as_posix()}"\n{top_extra}\n[remote]\n'
+        f'public_url = "{PUBLIC}"\npassphrase_command = "unused"\n{remote_extra}\n',
+        encoding="utf-8",
+    )
+    from icloud_domain_mail.remote import load_remote_settings
+    from icloud_domain_mail.remote_server import build_app
+
+    settings = load_settings(cfg)
+    rs = load_remote_settings(cfg, tmp_path)
+    provider = OwnerOAuthProvider(rs, passphrase=lambda: PASS)
+    return build_app(cfg, settings, provider), rs
+
+
+def _tool_names(client):
+    reg, verifier, login = _sign_in(client)
+    tok = _token(client, reg, verifier, login)
+    init = _mcp(
+        client,
+        tok["access_token"],
+        "initialize",
+        {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+    )
+    session = init.headers.get("mcp-session-id")
+    tools = _rpc_result(_mcp(client, tok["access_token"], "tools/list", session=session))["result"]["tools"]
+    return {t["name"]: t for t in tools}
+
+
+def test_organize_and_send_tools_when_allowed(tmp_path):
+    from icloud_domain_mail.remote import ORGANIZE_TOOLS, SEND_TOOLS
+
+    app, rs = _app(tmp_path, "allow_organize = true\nallow_send = true", "[send]\nenabled = true")
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            login_page = client.get("/login?req=x").text
+            assert "send mail as you" in login_page
+            tools = _tool_names(client)
+        assert set(tools) == REMOTE_TOOLS | ORGANIZE_TOOLS | SEND_TOOLS
+        assert tools["send_message"]["annotations"]["openWorldHint"] is True
+        assert "uploads" in tools["send_message"]["inputSchema"]["properties"]
+        assert "uploads" in tools["create_draft"]["inputSchema"]["properties"]
+    finally:
+        importlib.reload(server)
+
+
+def test_organize_only(tmp_path):
+    from icloud_domain_mail.remote import ORGANIZE_TOOLS
+
+    app, _ = _app(tmp_path, "allow_organize = true")
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            tools = _tool_names(client)
+        assert set(tools) == REMOTE_TOOLS | ORGANIZE_TOOLS
+    finally:
+        importlib.reload(server)
+
+
+def test_allow_send_needs_send_enabled(tmp_path):
+    with pytest.raises(ConfigError, match="needs \\[send\\] enabled"):
+        _app(tmp_path, "allow_send = true")
+    importlib.reload(server)
+
+
+def test_env_only_remote_settings(tmp_path, monkeypatch):
+    from icloud_domain_mail.remote import load_remote_settings
+
+    monkeypatch.setenv("ICLOUD_REMOTE_PUBLIC_URL", PUBLIC + "/")
+    monkeypatch.setenv("ICLOUD_REMOTE_PASSPHRASE_ENV", "MY_PASS")
+    monkeypatch.setenv("ICLOUD_REMOTE_ALLOW_ORGANIZE", "true")
+    monkeypatch.setenv("ICLOUD_REMOTE_CLIENT_IP_HEADER", "Fly-Client-IP")
+    monkeypatch.setenv("ICLOUD_DOMAIN_MAIL_CONFIG", str(tmp_path / "missing.toml"))
+    rs = load_remote_settings(None, tmp_path)
+    assert rs.public_url == PUBLIC and rs.allow_organize and not rs.allow_send
+    assert rs.client_ip_header == "Fly-Client-IP"
+    monkeypatch.setenv("MY_PASS", "x" * 25)
+    provider = OwnerOAuthProvider(rs)
+    assert provider.check_passphrase("x" * 25)
+    monkeypatch.setenv("MY_PASS", "")
+    provider._pass_cache = None
+    with pytest.raises(ConfigError):
+        provider.check_passphrase("x" * 25)
+
+
+def test_client_ip_header_separates_callers(tmp_path):
+    app, _ = _app(tmp_path, 'client_ip_header = "Fly-Client-IP"')
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            client.headers["Fly-Client-IP"] = "203.0.113.9"
+            for _ in range(5):
+                _, _, r = _sign_in(client, passphrase="wrong" * 5)
+                assert r.status_code == 401
+            _, _, r = _sign_in(client)
+            assert r.status_code == 429
+            client.headers["Fly-Client-IP"] = "198.51.100.7"
+            _, _, r = _sign_in(client)
+            assert r.status_code == 302
+    finally:
+        importlib.reload(server)

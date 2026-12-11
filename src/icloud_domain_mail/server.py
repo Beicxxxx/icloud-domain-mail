@@ -39,6 +39,8 @@ Access to the user's iCloud Mail, sending as their own custom-domain address.
   them when the user explicitly asked to send, after showing recipients, subject and body.
   They fail when sending is disabled in the config; then save a draft instead.
 * Messages are addressed by the `id` values that search_messages returns.
+* In a remote connector there are no local files: read attachments with get_attachment, and attach
+  files to new mail with `uploads` (base64 content), not `attachments` (local paths).
 """
 
 mcp = MCPServer(APP_NAME, title="iCloud domain mail", instructions=INSTRUCTIONS, version=__version__)
@@ -113,6 +115,13 @@ Addresses = Annotated[list[str] | None, Field(description='Addresses, e.g. ["Pro
 MessageId = Annotated[str, Field(description="A message id returned by search_messages / get_thread")]
 Sender = Annotated[str | None, Field(description="One of the configured sender addresses; default is the first")]
 Files = Annotated[list[str] | None, Field(description="Local file paths inside the configured attachment folders")]
+Uploads = Annotated[
+    list[dict[str, str]] | None,
+    Field(
+        description='Files sent inline, for remote use: [{"filename": "cv.pdf", "content_base64": "...", '
+        '"content_type": "application/pdf"}]. content_type is optional.'
+    ),
+]
 
 
 @tool("Show configuration", READ)
@@ -189,6 +198,15 @@ def save_attachment(
     return service().save_attachment(id, part)
 
 
+@tool("Get attachment", READ)
+def get_attachment(
+    id: MessageId,
+    part: Annotated[str, Field(description="The `part` value from get_message's attachment list")],
+) -> dict[str, Any]:
+    """Return one attachment's content: text for text files, otherwise base64 (up to 10 MB). Writes no file."""
+    return service().get_attachment(id, part)
+
+
 @tool("Create draft", WRITE)
 def create_draft(
     body: Annotated[str, Field(description="Plain-text body")],
@@ -203,6 +221,7 @@ def create_draft(
     ] = None,
     reply_all: bool = False,
     quote: Annotated[bool, Field(description="Quote the original below the reply")] = True,
+    uploads: Uploads = None,
 ) -> dict[str, Any]:
     """Save a new message to iCloud Drafts. Nothing is sent; the user can review and send it from Apple Mail.
 
@@ -218,6 +237,7 @@ def create_draft(
         reply_to_id=reply_to,
         reply_all=reply_all,
         quote=quote,
+        uploads=uploads,
     )
 
 
@@ -229,10 +249,17 @@ def draft_reply(
     attachments: Files = None,
     sender: Sender = None,
     quote: bool = True,
+    uploads: Uploads = None,
 ) -> dict[str, Any]:
     """Save a correctly threaded reply (In-Reply-To, References, "Re:") to Drafts. Nothing is sent."""
     return service().create_draft(
-        body=body, attachments=attachments, sender=sender, reply_to_id=id, reply_all=reply_all, quote=quote
+        body=body,
+        attachments=attachments,
+        sender=sender,
+        reply_to_id=id,
+        reply_all=reply_all,
+        quote=quote,
+        uploads=uploads,
     )
 
 
@@ -246,10 +273,19 @@ def update_draft(
     subject: str | None = None,
     attachments: Files = None,
     sender: Sender = None,
+    uploads: Uploads = None,
 ) -> dict[str, Any]:
     """Replace a draft with a new version (IMAP cannot edit in place: saves the new one, deletes the old)."""
     return service().update_draft(
-        draft_id, body=body, to=to, cc=cc, bcc=bcc, subject=subject, attachments=attachments, sender=sender
+        draft_id,
+        body=body,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        subject=subject,
+        attachments=attachments,
+        sender=sender,
+        uploads=uploads,
     )
 
 
@@ -269,6 +305,7 @@ def send_message(
     attachments: Files = None,
     sender: Sender = None,
     idempotency_key: IdemKey = None,
+    uploads: Uploads = None,
 ) -> dict[str, Any]:
     """Send a new email immediately. Cannot be undone. Only when the user explicitly asked to send.
 
@@ -282,6 +319,7 @@ def send_message(
         attachments=attachments,
         sender=sender,
         idempotency_key=idempotency_key,
+        uploads=uploads,
     )
 
 
@@ -294,6 +332,7 @@ def send_reply(
     sender: Sender = None,
     quote: bool = True,
     idempotency_key: IdemKey = None,
+    uploads: Uploads = None,
 ) -> dict[str, Any]:
     """Send a threaded reply immediately. Cannot be undone. Only when the user explicitly asked to send."""
     return service().send_message(
@@ -304,6 +343,7 @@ def send_reply(
         reply_all=reply_all,
         quote=quote,
         idempotency_key=idempotency_key,
+        uploads=uploads,
     )
 
 
@@ -322,6 +362,14 @@ def move_message(
 ) -> dict[str, Any]:
     """Move a message to another folder (use to_folder="trash" to delete)."""
     return service().move(id, to_folder)
+
+
+@tool("Create folder", WRITE)
+def create_folder(
+    name: Annotated[str, Field(description='New folder name, e.g. "Applications/2027"')],
+) -> dict[str, Any]:
+    """Create a mail folder (does nothing if it already exists)."""
+    return service().create_folder(name)
 
 
 @tool("Set flags", WRITE)
@@ -362,7 +410,7 @@ def _cmd_set_password(settings: Settings) -> int:
     return 0
 
 
-def _cmd_check(settings: Settings) -> int:
+def _cmd_check(settings: Settings, smtp: bool = False) -> int:
     svc = MailService(settings)
     print(f"login: {settings.login}")
     print(f"senders: {', '.join(str(s) for s in settings.senders)}")
@@ -372,7 +420,13 @@ def _cmd_check(settings: Settings) -> int:
         if f["role"]:
             print(f"  {f['role']:8} → {f['name']}")
     print(f"sending: {'ENABLED' if settings.send.enabled else 'disabled (drafts only)'}")
-    print("SMTP is not tested here, so nothing is sent.")
+    if smtp:
+        from .smtp import check_login
+
+        check_login(settings, secrets.get_password(settings))
+        print(f"SMTP ok: signed in to {settings.smtp_host}:{settings.smtp_port} (nothing was sent)")
+    else:
+        print("SMTP is not tested here (add --smtp to test the login), so nothing is sent.")
     return 0
 
 
@@ -389,6 +443,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default="127.0.0.1", help="serve-http: listen address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="serve-http: port (default 8787)")
+    parser.add_argument("--smtp", action="store_true", help="check: also test the SMTP login (sends nothing)")
     args = parser.parse_args(argv)
     _config_path = args.config
     if args.command == "config-path":
@@ -416,8 +471,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     try:
         settings = load_settings(args.config)
-        code = _cmd_set_password(settings) if args.command == "set-password" else _cmd_check(settings)
-    except (ConfigError, MailError) as e:
+        code = _cmd_set_password(settings) if args.command == "set-password" else _cmd_check(settings, args.smtp)
+    except (ConfigError, MailError, OSError, smtplib.SMTPException) as e:
         print(f"error: {e}", file=sys.stderr)
         code = 2
     sys.exit(code)
