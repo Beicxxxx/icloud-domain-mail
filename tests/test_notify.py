@@ -140,19 +140,21 @@ def test_missing_telegram_token_is_a_failure():
 
 def test_notify_config(tmp_path, monkeypatch):
     p = tmp_path / "c.toml"
-    p.write_text('[notify]\nenabled = true\nntfy_url = "https://ntfy.sh/abc"\nfolders = ["INBOX", "申博"]\n')
+    p.write_text(
+        '[notify]\nenabled = true\nntfy_url = "https://ntfy.sh/abc"\nfolders = ["INBOX", "申博"]\n', encoding="utf-8"
+    )
     ns = load_notify_settings(p)
     assert ns.channels == ["ntfy"] and ns.folders == ("INBOX", "申博")
-    p.write_text("[notify]\nenabled = true\n")
+    p.write_text("[notify]\nenabled = true\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="no channel"):
         load_notify_settings(p)
     monkeypatch.setenv("ICLOUD_NOTIFY_TELEGRAM_CHAT_ID", "42")
     ns = load_notify_settings(p)
     assert ns.channels == ["telegram"] and ns.telegram_token_env == "TELEGRAM_BOT_TOKEN"
-    p.write_text('[notify]\nntfy_url = "http://ntfy.sh/abc"\n')
+    p.write_text('[notify]\nntfy_url = "http://ntfy.sh/abc"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="https"):
         load_notify_settings(p)
-    p.write_text("[notify]\npoll_seconds = 1\n")
+    p.write_text("[notify]\npoll_seconds = 1\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="at least 10"):
         load_notify_settings(p)
     assert not load_notify_settings(tmp_path / "missing.toml").enabled
