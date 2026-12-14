@@ -78,6 +78,7 @@ REMOTE_TOOLS = frozenset(
         "get_message",
         "get_thread",
         "get_attachment",
+        "check_new_mail",
         "create_draft",
         "draft_reply",
         "update_draft",

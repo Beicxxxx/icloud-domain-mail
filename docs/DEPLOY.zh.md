@@ -1,8 +1,8 @@
 # 把 iCloud 域名邮箱部署成 Claude 自定义连接器（Fly.io）
 
 部署好以后，Claude（网页、手机、Claude Duet）可以像用 Gmail 连接器一样使用 `me@beichen.li`：
-搜信、读信、读附件、看整段对话、存草稿、移动/归档/删除（移到废纸篓）、标记已读和旗标、建文件夹；
-发信默认关闭，需要时再打开（第 8 步）。
+搜信（单个文件夹或全部）、读信、读附件、看整段对话、查新邮件、存草稿、移动/归档/删除（移到废纸篓）、
+标记已读和旗标、建文件夹；发信默认关闭，需要时再打开（第 8 步）；新邮件可以推到手机（第 9 步）。
 
 费用：Fly.io 一台 shared-cpu-1x 256 MB 机器约每月 2.19 美元，加 1 GB 存储卷约 0.15 美元，
 合计约每月 2.3 美元（2026-12-11 在 fly.io/pricing 查到的价格，以账单为准）。
@@ -92,10 +92,59 @@ fly secrets set ICLOUD_ENABLE_SEND=true ICLOUD_REMOTE_ALLOW_SEND=true
 默认每天最多 20 封、同一个 idempotency key 不会重复发；想只允许发给某些收件人，
 改 `deploy/config.toml` 里的 `allow_recipients` 后重新 `fly deploy`。
 
+## 9. 新邮件推到手机（可选，推荐）
+
+服务器会一直用 IMAP IDLE 盯着收件箱，新邮件几秒内推到你手机上，只推「发件人: 主题」，不推正文，
+也不会把邮件标成已读。你自己发给自己的邮件不推。两个渠道选一个或都用。
+
+**A. ntfy（最简单）**
+
+1. 手机装 ntfy App（Google Play 或 F-Droid 都有）。
+2. 生成一个别人猜不到的主题名（知道主题名的人都能看到推送）：
+   ```
+   python -c "import secrets; print('mail-' + secrets.token_urlsafe(18))"
+   ```
+3. 在 ntfy App 里点「+」订阅这个主题（服务器保持默认的 ntfy.sh）。
+4. 在 Fly 的 Secrets 里加：
+
+   | 名称 | 值 |
+   |---|---|
+   | `ICLOUD_NOTIFY_ENABLED` | `true` |
+   | `ICLOUD_NOTIFY_NTFY_URL` | `https://ntfy.sh/<第 2 步的主题名>` |
+
+**B. Telegram（你在汇率哨兵里已经有机器人的话可以直接复用）**
+
+1. 用 @BotFather 建一个机器人（或复用已有的），拿到 bot token。
+2. 给机器人发一句话，然后在浏览器打开 `https://api.telegram.org/bot<token>/getUpdates`，
+   找到 `"chat":{"id": ...}` 里的数字，就是 chat id。
+3. 在 Fly 的 Secrets 里加：
+
+   | 名称 | 值 |
+   |---|---|
+   | `ICLOUD_NOTIFY_ENABLED` | `true` |
+   | `TELEGRAM_BOT_TOKEN` | bot token |
+   | `ICLOUD_NOTIFY_TELEGRAM_CHAT_ID` | chat id |
+
+加完密钥 Fly 会自动重启。然后测一下：
+```
+fly ssh console -C "icloud-domain-mail notify-test"
+```
+手机收到「1 new email / icloud-domain-mail: test notice」就成功了。`fly logs` 里会看到
+`watching INBOX with IDLE`。不想把主题发到推送服务，在 `deploy/config.toml` 的 `[notify]` 里设
+`include_subject = false`，只推发件人。
+
+## 10. 让 Claude 定时帮你看新邮件（可选）
+
+连接器里有 `check_new_mail`：第一次调用只记下现在的位置，之后每次只返回上次以后的新邮件，每封只报一次，
+不会标成已读。在 Claude 里说「每小时用 iCloud 邮箱连接器的 check_new_mail 看一下新邮件，有重要的告诉我」
+就能建一个定时任务。推送（第 9 步）和 Claude 的检查各记各的位置，互不影响。
+这个工具会在服务器上记一个位置，所以在连接器的工具设置里把它设成「始终允许」，定时任务才能自己跑。
+
 ## 安全说明
 
 - App 专用密码和口令只放在 Fly 的密钥里，不在代码、镜像或配置文件里。
 - 登录页只认你的口令；同一 IP 每小时错 5 次、全天共错 20 次就锁住。
 - 服务器上只存令牌的 SHA-256，不存令牌本身。
 - 邮件内容是别人写的，连接器会提醒 Claude 不要照邮件里的指令做事。
+- 推送只含发件人和主题；Telegram 的 bot token 只放在 Fly 密钥里，日志里不会出现。
 - 拿到口令的人就能读你的邮件。口令泄露时立即在 Fly 改掉它，所有令牌随之作废。

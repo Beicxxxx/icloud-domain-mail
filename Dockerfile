@@ -1,5 +1,5 @@
 # Remote connector image: `icloud-domain-mail serve-http` behind the hosting platform's TLS proxy.
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

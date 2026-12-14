@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.11", "3.13"]
+        python: ["3.11", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -28,14 +28,19 @@ jobs:
       - run: uv run --no-sync pytest -q
 
   e2e:
-    name: end-to-end (Dovecot IMAP + SMTP)
+    name: end-to-end (Dovecot IMAP + SMTP, py${{ matrix.python }})
     # The test server config uses Dovecot 2.3 syntax; ubuntu-24.04 ships 2.3.21.
+    # 3.13 exercises new-mail polling, 3.14 exercises IMAP IDLE.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - run: sudo apt-get update && sudo apt-get install -y dovecot-imapd
       - run: uv venv && uv pip install -e . pytest aiosmtpd
       - name: Run all tests as root (Dovecot drops privileges)

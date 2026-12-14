@@ -9,6 +9,8 @@
 #   ICLOUD_REMOTE_PUBLIC_URL   e.g. https://your-app.fly.dev
 # Optional:
 #   ICLOUD_ENABLE_SEND=true and ICLOUD_REMOTE_ALLOW_SEND=true   turn sending on (both needed)
+#   ICLOUD_NOTIFY_ENABLED=true plus ICLOUD_NOTIFY_NTFY_URL, and/or
+#   TELEGRAM_BOT_TOKEN and ICLOUD_NOTIFY_TELEGRAM_CHAT_ID      push new-mail notices to your phone
 
 state_dir = "/data"          # OAuth token hashes and the send ledger; a persistent volume
 password_env = "ICLOUD_APP_PASSWORD"
@@ -25,3 +27,9 @@ allow_send = false           # ICLOUD_REMOTE_ALLOW_SEND overrides this
 client_ip_header = "Fly-Client-IP"
 access_token_minutes = 60
 refresh_token_days = 30
+
+[notify]
+enabled = false              # ICLOUD_NOTIFY_ENABLED overrides this
+folders = ["INBOX"]
+telegram_token_env = "TELEGRAM_BOT_TOKEN"
+include_subject = true

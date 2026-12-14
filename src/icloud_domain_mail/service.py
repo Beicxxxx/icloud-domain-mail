@@ -13,6 +13,7 @@ from typing import Any
 
 from . import compose, mime, sandbox, secrets
 from .config import Settings
+from .cursors import CursorStore, check_consumer
 from .guard import SendLedger, bare
 from .imap import Fetched, ImapSession, MailError
 from .smtp import send_raw
@@ -22,6 +23,8 @@ UNTRUSTED_NOTE = (
 )
 MAX_INLINE_ATTACHMENT = 10 * 1024 * 1024
 TEXT_TYPES = ("text/", "application/json", "application/xml", "message/rfc822")
+SKIP_IN_ALL = {"trash", "junk", "drafts"}
+MAX_FOLDERS_IN_ALL = 40
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
@@ -125,6 +128,7 @@ class MailService:
         self._session_factory = session_factory or self._default_session
         self._send_raw = sender
         self.ledger = SendLedger(settings.state_dir)
+        self.cursors = CursorStore(settings.state_dir)
 
     def _default_session(self) -> ImapSession:
         s = self.settings
@@ -176,6 +180,7 @@ class MailService:
         offset: int = 0,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 100))
+        offset = max(0, offset)
         criteria, literal, local = build_criteria(
             text=text,
             from_=from_,
@@ -186,6 +191,8 @@ class MailService:
             unread_only=unread_only,
             flagged_only=flagged_only,
         )
+        if folder.strip().lower() == "all":
+            return self._search_all(criteria, literal, local, limit, offset)
         with self.session() as imap:
             folder = self._resolve_folder(imap, folder)
             validity = imap.select(folder)
@@ -212,6 +219,108 @@ class MailService:
             "returned": len(results),
             "next_offset": pos if pos < len(uids) else None,
             "messages": results,
+        }
+
+    def _search_all(
+        self, criteria: list[str], literal: str | None, local: list[tuple[str, str]], limit: int, offset: int
+    ) -> dict[str, Any]:
+        """Search every mail folder except Trash, Junk and Drafts; merge newest first."""
+        want = offset + limit
+        merged: list[dict[str, Any]] = []
+        total = 0
+        searched: list[str] = []
+        with self.session() as imap:
+            for f in imap.list_folders():
+                if f.role in SKIP_IN_ALL or any(fl.lower() == "\\noselect" for fl in f.flags):
+                    continue
+                if len(searched) >= MAX_FOLDERS_IN_ALL:
+                    break
+                validity = imap.select(f.name)
+                searched.append(f.name)
+                uids = sorted(imap.uid_search(criteria, literal), reverse=True)
+                total += len(uids)
+                kept = 0
+                pos = 0
+                while kept < want and pos < len(uids):
+                    batch = uids[pos : pos + max(want * 2, 20)]
+                    pos += len(batch)
+                    fetched = imap.fetch_headers(batch)
+                    for uid in batch:
+                        rec = fetched.get(uid)
+                        if rec is None:
+                            continue
+                        summary = summarize(f.name, validity, rec)
+                        if all(self._local_match(summary, k, v) for k, v in local):
+                            merged.append(summary)
+                            kept += 1
+                        if kept >= want:
+                            break
+        merged.sort(key=_date_key, reverse=True)
+        page = merged[offset : offset + limit]
+        more = len(merged) > offset + limit or total > len(merged)
+        return {
+            "folder": "all",
+            "folders_searched": searched,
+            "total_matches": total,
+            "returned": len(page),
+            "next_offset": offset + len(page) if more and page else None,
+            "messages": page,
+        }
+
+    # -- new mail ---------------------------------------------------------
+    def check_new_mail(
+        self,
+        folders: list[str] | None = None,
+        consumer: str = "assistant",
+        advance: bool = True,
+        max_messages: int = 50,
+    ) -> dict[str, Any]:
+        """Messages that arrived since this consumer last checked. Never marks mail as read.
+
+        The first check of a folder only records where the folder is now; later checks
+        report what arrived after that. Each consumer (e.g. a scheduled assistant run, the
+        push notifier) keeps its own place, so they do not take messages from each other.
+        """
+        consumer = check_consumer(consumer)
+        max_messages = max(1, min(max_messages, 100))
+        report: list[dict[str, Any]] = []
+        messages: list[dict[str, Any]] = []
+        with self.session() as imap:
+            for name in folders or ["INBOX"]:
+                folder = self._resolve_folder(imap, name)
+                validity = imap.select(folder)
+                mark = self.cursors.get(consumer, folder)
+                if mark is None or (mark[0] and validity and mark[0] != validity):
+                    top = imap.highest_uid()
+                    if advance:
+                        self.cursors.set(consumer, folder, validity, top)
+                    report.append(
+                        {
+                            "folder": folder,
+                            "status": "started watching" if mark is None else "folder was rebuilt; watching again",
+                            "new": 0,
+                        }
+                    )
+                    continue
+                uids = imap.uids_after(mark[1])
+                room = max_messages - len(messages)
+                chunk = uids[:room] if room > 0 else []
+                fetched = imap.fetch_headers(chunk)
+                for uid in chunk:
+                    rec = fetched.get(uid)
+                    if rec is not None:
+                        messages.append(summarize(folder, validity, rec))
+                if advance and chunk:
+                    self.cursors.set(consumer, folder, validity, chunk[-1])
+                report.append({"folder": folder, "status": "checked", "new": len(uids), "more": len(uids) > len(chunk)})
+        messages.sort(key=_date_key, reverse=True)
+        return {
+            "note": UNTRUSTED_NOTE,
+            "consumer": consumer,
+            "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "advanced": advance,
+            "folders": report,
+            "messages": messages,
         }
 
     @staticmethod
@@ -257,6 +366,14 @@ class MailService:
             "body_truncated": truncated,
             "body_from_html": body.from_html,
             "attachments": [a.__dict__ for a in body.attachments],
+            **(
+                {
+                    "warning": "iCloud returned only this message's header over IMAP (it does this for some "
+                    "older mail). Open it in iCloud Mail to read the body."
+                }
+                if rec.incomplete
+                else {}
+            ),
         }
 
     def get_thread(self, message_id: str, max_messages: int = 30) -> dict[str, Any]:
