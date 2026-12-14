@@ -57,6 +57,17 @@ class Fetched:
     flags: tuple[str, ...]
     size: int | None
     data: bytes
+    incomplete: bool = False
+
+
+def looks_headers_only(rec: Fetched) -> bool:
+    """True when a full-message fetch came back as little more than the header block."""
+    if not rec.size or not rec.data:
+        return False
+    head, sep, body = rec.data.partition(b"\r\n\r\n")
+    if not sep:
+        head, sep, body = rec.data.partition(b"\n\n")
+    return not body.strip() and rec.size > len(rec.data) + 64
 
 
 def quote(text: str) -> str:
@@ -160,6 +171,7 @@ class ImapSession:
         self._folders: list[Folder] | None = None
         self._selected: tuple[str, bool] | None = None
         self.uidvalidity: int | None = None
+        self.uidnext: int | None = None
 
     # -- connection -----------------------------------------------------
     def __enter__(self) -> ImapSession:
@@ -222,6 +234,11 @@ class ImapSession:
             self.uidvalidity = int(vals[0]) if vals and vals[0] is not None else 0
         except (TypeError, ValueError):
             self.uidvalidity = 0
+        _, vals = self.conn.response("UIDNEXT")
+        try:
+            self.uidnext = int(vals[0]) if vals and vals[0] is not None else None
+        except (TypeError, ValueError):
+            self.uidnext = None
         self._selected = (folder, readonly)
         return self.uidvalidity
 
@@ -247,6 +264,45 @@ class ImapSession:
                 out.extend(int(x) for x in chunk.split())
         return sorted(set(out))
 
+    def uids_after(self, last_uid: int) -> list[int]:
+        """UIDs above ``last_uid`` in the selected folder.
+
+        RFC 3501 says ``N:*`` always includes the highest UID, even below N; iCloud instead
+        returns nothing. Filtering on ``> last_uid`` gives the same answer on both.
+        """
+        return [u for u in self.uid_search(["UID", f"{last_uid + 1}:*"]) if u > last_uid]
+
+    def highest_uid(self) -> int:
+        """The highest UID in the selected folder (0 when empty)."""
+        if self.uidnext:
+            return self.uidnext - 1
+        uids = self.uid_search(["ALL"])
+        return max(uids) if uids else 0
+
+    def noop(self) -> None:
+        assert self.conn is not None
+        typ, data = self.conn.noop()
+        self._ok(typ, data, "NOOP")
+
+    def wait_for_change(self, seconds: float) -> bool:
+        """Block up to ``seconds`` for the selected folder to change. Returns True on a change.
+
+        Uses IMAP IDLE when this Python's imaplib supports it (3.14+) and the server offers it
+        (iCloud does); otherwise sleeps and sends NOOP, which also reports new mail.
+        """
+        assert self.conn is not None
+        if hasattr(self.conn, "idle") and "IDLE" in self.capabilities:
+            with self.conn.idle(duration=seconds) as idler:
+                for typ, _data in idler:
+                    if typ in ("EXISTS", "RECENT", "EXPUNGE", "FETCH"):
+                        return True
+            return False
+        time.sleep(seconds)
+        self.conn.untagged_responses.pop("EXISTS", None)
+        typ, data = self.conn.noop()
+        self._ok(typ, data, "NOOP")
+        return bool(self.conn.untagged_responses.pop("EXISTS", None))
+
     def fetch_headers(self, uids: Sequence[int]) -> dict[int, Fetched]:
         if not uids:
             return {}
@@ -263,6 +319,15 @@ class ImapSession:
         rec = parse_fetch(data).get(uid)
         if rec is None or not rec.data:
             raise MailError(f"message uid {uid} not found (it may have been moved or deleted)")
+        if looks_headers_only(rec):
+            # iCloud sometimes answers BODY[] for older messages with the header only.
+            # Asking for the header and the text as two sections often still works.
+            typ, data = self.conn.uid("FETCH", str(uid), "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
+            if typ == "OK":
+                parts = [item[1] for item in data if isinstance(item, tuple) and len(item) > 1]
+                if len(parts) == 2 and parts[1]:
+                    rec.data = parts[0] + parts[1]
+            rec.incomplete = looks_headers_only(rec)
         return rec
 
     # -- writes ---------------------------------------------------------

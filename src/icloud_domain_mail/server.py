@@ -141,7 +141,11 @@ def list_folders() -> list[dict[str, Any]]:
 @tool("Search messages", READ)
 def search_messages(
     folder: Annotated[
-        str, Field(description="Folder name, or a role: inbox, sent, drafts, archive, trash, junk")
+        str,
+        Field(
+            description="Folder name, or a role: inbox, sent, drafts, archive, trash, junk; "
+            "or `all` for every folder except trash, junk and drafts"
+        ),
     ] = "INBOX",
     text: Annotated[str | None, Field(description="Words anywhere in headers or body")] = None,
     sender: Annotated[str | None, Field(description="From (name or address) contains")] = None,
@@ -154,7 +158,7 @@ def search_messages(
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
     offset: Annotated[int, Field(ge=0, description="Use next_offset from a previous call to page")] = 0,
 ) -> dict[str, Any]:
-    """Search one folder, newest first. Returns headers only; read a message with get_message.
+    """Search one folder (or `all`), newest first. Returns headers only; read a message with get_message.
 
     Reading does not mark anything as read."""
     return service().search(
@@ -170,6 +174,31 @@ def search_messages(
         limit=limit,
         offset=offset,
     )
+
+
+CHECKS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+
+
+@tool("Check for new mail", CHECKS)
+def check_new_mail(
+    folders: Annotated[list[str] | None, Field(description='Folders or roles to check; default ["INBOX"]')] = None,
+    consumer: Annotated[
+        str,
+        Field(description="Who is checking. Each name keeps its own place, e.g. one per scheduled routine"),
+    ] = "assistant",
+    advance: Annotated[
+        bool, Field(description="Move this consumer's place past what is returned (false: just look)")
+    ] = True,
+    max_messages: Annotated[int, Field(ge=1, le=100)] = 50,
+) -> dict[str, Any]:
+    """List mail that arrived since this consumer's last check, newest first (headers only).
+
+    The first check of a folder only starts watching and returns nothing. Does not mark mail as
+    read and does not change the mailbox; it only records this consumer's place on the server.
+    Use it in a scheduled check to tell the user about new mail exactly once."""
+    if consumer.strip().lower() == "push":
+        raise ValueError("the name `push` belongs to the phone notifier; use another consumer name")
+    return service().check_new_mail(folders, consumer=consumer, advance=advance, max_messages=max_messages)
 
 
 @tool("Read message", READ)
@@ -430,6 +459,28 @@ def _cmd_check(settings: Settings, smtp: bool = False) -> int:
     return 0
 
 
+def _cmd_watch(config_path: Path | None, settings: Settings, test: bool = False) -> int:
+    from .notify import Watcher, format_notice, load_notify_settings, send_notice
+
+    ns = load_notify_settings(config_path)
+    if not ns.channels:
+        print("error: [notify] has no channel; set ntfy_url, or telegram_chat_id and a bot token", file=sys.stderr)
+        return 2
+    if test:
+        title, body = format_notice([{"from": "icloud-domain-mail", "subject": "test notice"}], True)
+        failed = send_notice(ns, title, body)
+        print(f"sent to: {', '.join(c for c in ns.channels if c not in failed) or 'nothing'}")
+        if failed:
+            print(f"failed: {', '.join(failed)} (see the log above)", file=sys.stderr)
+        return 1 if failed else 0
+    print(f"watching {', '.join(ns.folders)}; notices go to {', '.join(ns.channels)}. Ctrl+C stops.")
+    try:
+        Watcher(settings, ns).run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     global _config_path
     parser = argparse.ArgumentParser(prog=APP_NAME, description="iCloud Mail MCP server (stdio).")
@@ -439,7 +490,16 @@ def main(argv: list[str] | None = None) -> None:
         "command",
         nargs="?",
         default="serve",
-        choices=["serve", "serve-http", "revoke-tokens", "set-password", "check", "config-path"],
+        choices=[
+            "serve",
+            "serve-http",
+            "revoke-tokens",
+            "set-password",
+            "check",
+            "config-path",
+            "watch",
+            "notify-test",
+        ],
     )
     parser.add_argument("--host", default="127.0.0.1", help="serve-http: listen address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="serve-http: port (default 8787)")
@@ -469,6 +529,14 @@ def main(argv: list[str] | None = None) -> None:
             print(f"error: {e}", file=sys.stderr)
             sys.exit(2)
         return
+    if args.command in ("watch", "notify-test"):
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
+        try:
+            settings = load_settings(args.config)
+            sys.exit(_cmd_watch(args.config, settings, test=args.command == "notify-test"))
+        except ConfigError as e:
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(2)
     try:
         settings = load_settings(args.config)
         code = _cmd_set_password(settings) if args.command == "set-password" else _cmd_check(settings, args.smtp)

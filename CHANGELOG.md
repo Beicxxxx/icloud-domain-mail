@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+New mail: `check_new_mail` returns what arrived since a caller's last check, once, with a separate
+place per caller and no read flags touched. Optional `[notify]` push: IMAP IDLE (Python 3.14+) or
+polling, one short notice per batch to ntfy and/or Telegram, own mail skipped; runs inside
+`serve-http` or as `icloud-domain-mail watch`; `notify-test` command. `search_messages` takes
+`folder="all"`. iCloud fixes: new-mail checks do not rely on `UID FETCH n:*`; when iCloud returns
+only the header for an older message, the body is fetched again as HEADER + TEXT, and
+`get_message` warns if it is still missing. Container image moves to Python 3.14 for IDLE.
+
 ## 0.3.0 (unreleased)
 
 Remote mode can offer the full mailbox: `allow_organize` (move, flags, `create_folder`) and `allow_send`

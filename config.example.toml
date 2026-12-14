@@ -43,3 +43,14 @@ max_per_day = 20
 # imap_host = "imap.mail.me.com"
 # smtp_host = "smtp.mail.me.com"
 # save_sent_copy = true   # file a copy in Sent Messages after sending; set false if you see duplicates
+
+# [notify]
+# Push a short notice (sender and subject) to your phone when new mail arrives.
+# Runs inside `serve-http`, or on its own with `icloud-domain-mail watch`.
+# enabled = true
+# folders = ["INBOX"]
+# ntfy_url = "https://ntfy.sh/<long-random-topic>"   # install the ntfy app and subscribe to the topic
+# ntfy_token_env = "NTFY_TOKEN"                      # only if your topic needs an access token
+# telegram_token_env = "TELEGRAM_BOT_TOKEN"          # bot token, read from this environment variable
+# telegram_chat_id = "123456789"
+# include_subject = true

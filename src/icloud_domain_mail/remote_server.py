@@ -69,6 +69,14 @@ def serve_http(config_path: Path | None, settings: Settings, host: str, port: in
 
     app = build_app(config_path, settings)
     rs = load_remote_settings(config_path, settings.state_dir)
+    from .notify import load_notify_settings, start_in_background
+
+    ns = load_notify_settings(config_path)
+    if ns.enabled:
+        start_in_background(settings, ns)
+        logging.getLogger("icloud-domain-mail").info(
+            "new-mail notices on for %s via %s", ", ".join(ns.folders), ", ".join(ns.channels)
+        )
     logging.getLogger("icloud-domain-mail").info(
         "serving %s/mcp on %s:%s; tools: %s", rs.public_url, host, port, ", ".join(sorted(rs.tool_names()))
     )

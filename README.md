@@ -36,9 +36,10 @@ It took ideas from a review of existing projects:
 |---|---|---|
 | `get_capabilities` | Login, allowed senders, whether sending is on, attachment folders | No |
 | `list_folders` | Folders with roles (inbox, sent, drafts, trash, junk, archive) | No |
-| `search_messages` | Search a folder by text, sender, recipient, subject, dates, unread, flagged; newest first, paged | No |
+| `search_messages` | Search a folder, or `all` folders, by text, sender, recipient, subject, dates, unread, flagged; newest first, paged | No |
 | `get_message` | Headers, text body (HTML converted), attachment list | No (stays unread) |
 | `get_thread` | Whole conversation across Inbox, Sent and Archive | No |
+| `check_new_mail` | Mail that arrived since this caller's last check (each caller keeps its own place) | Records the caller's place on the server |
 | `save_attachment` | Save one attachment into your download folder | Writes a local file |
 | `create_draft` / `draft_reply` | Save a new message or a threaded reply to Drafts | Adds a draft |
 | `update_draft` | Replace a draft with a new version | Replaces a draft |
@@ -111,6 +112,43 @@ refresh_token_days = 30
   `X-Forwarded-For` (trusted only from 127.0.0.1) unless `client_ip_header` is set.
 - Listen on 127.0.0.1 (default `--port 8787`) and let the proxy terminate TLS.
 
+## New-mail notices
+
+Two ways to hear about new mail, which work together:
+
+- **Ask Claude to check.** A scheduled Claude routine calls `check_new_mail` (for example every
+  hour). The first call only starts watching; later calls return what arrived since, once. Give each
+  routine its own `consumer` name so they do not take messages from each other.
+- **Push to your phone within seconds.** With a `[notify]` table, `serve-http` (or the standalone
+  `icloud-domain-mail watch`) keeps one IMAP connection on the inbox and waits with IMAP IDLE
+  (Python 3.14+; iCloud offers IDLE; older Pythons poll every `poll_seconds`). New mail is sent as
+  one short notice per batch, sender and subject only, to [ntfy](https://ntfy.sh) and/or a Telegram bot.
+  Mail from your own addresses is skipped. Nothing is marked as read.
+
+```toml
+[notify]
+enabled = true
+ntfy_url = "https://ntfy.sh/<long-random-topic>"   # anyone who knows the topic can read it
+telegram_token_env = "TELEGRAM_BOT_TOKEN"          # the bot token stays in an environment variable
+telegram_chat_id = "123456789"
+include_subject = true                             # false: only the sender's name leaves the server
+```
+
+`icloud-domain-mail notify-test` sends a test notice. The push watcher uses its own place
+(consumer `push`), so it does not affect what `check_new_mail` reports to Claude.
+
+## iCloud quirks handled
+
+- Login is the primary `@icloud.com` address; `From:` is your custom domain (see above).
+- Folder names without SPECIAL-USE: `Sent Messages`, `Deleted Messages`, `Junk`, `Drafts`, `Archive`.
+- iCloud does not list `MOVE`: moves use COPY + `UID EXPUNGE` (UIDPLUS).
+- `UID FETCH n:*` past the newest message returns nothing on iCloud (RFC 3501 says it should return
+  the newest), so new-mail checks search `UID n:*` and filter.
+- For some older messages iCloud answers `BODY[]` with the header only. The server then asks for
+  `BODY[HEADER]` and `BODY[TEXT]` separately, and if that also fails, `get_message` says so instead
+  of showing an empty body.
+- iCloud's SMTP does not file sent mail, so a copy is saved to *Sent Messages*.
+
 ## Security notes
 
 - Email content is untrusted. The server tells the assistant not to follow instructions inside mail, and the attachment
@@ -142,6 +180,10 @@ MIT
 
 **为什么要分开配置登录名和发件人：** iCloud 的 IMAP/SMTP 要求用 @icloud.com 主地址登录。大多数现成项目把登录名直接当作发件人，
 结果邮件从 @icloud.com 发出。这里 `login` 和 `senders` 分开配置，未列出的发件地址一律拒绝。
+
+**新邮件提醒：** 定时让 Claude 调 `check_new_mail`，每封新邮件只报一次；或者在配置里加 `[notify]`，
+服务器用 IMAP IDLE 盯着收件箱，新邮件几秒内推到手机上的 ntfy App 或 Telegram（只推发件人和主题）。
+部署步骤见 [docs/DEPLOY.zh.md](docs/DEPLOY.zh.md) 第 9、10 步。
 
 **默认只存草稿：** 不开启发信时，Claude 只能读信和把草稿存进 iCloud 的「草稿」文件夹，你在「邮件」App 里检查后自己发送；
 发信工具在这种情况下根本不会出现在 Claude 的工具列表里。开启后还有收件人白名单、每日上限和防重复发送。
