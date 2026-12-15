@@ -85,6 +85,9 @@ class Settings:
     state_dir: Path = field(default_factory=default_config_dir)
     timeout: float = 30.0
     ca_file: Path | None = None  # only for testing against a private server
+    fetch_urls: bool = True  # attach_from_url: download public https files
+    github_token_command: str | None = None  # read token for private GitHub files (attach_from_url)
+    github_token_env: str | None = None
 
     @property
     def default_sender(self) -> Sender:
@@ -158,6 +161,13 @@ def load_settings(path: Path | None = None) -> Settings:
     if os.environ.get("ICLOUD_ATTACHMENT_ROOTS"):
         roots = os.environ["ICLOUD_ATTACHMENT_ROOTS"].split(os.pathsep)
     download = os.environ.get("ICLOUD_DOWNLOAD_DIR") or att.get("download_dir")
+    fetch_urls = att.get("fetch_urls", True)
+    if os.environ.get("ICLOUD_FETCH_URLS") is not None:
+        fetch_urls = os.environ["ICLOUD_FETCH_URLS"].strip().lower() in {"1", "true", "yes"}
+    if not isinstance(fetch_urls, bool):
+        raise ConfigError("attachments.fetch_urls must be true or false")
+    gh_cmd = att.get("github_token_command")
+    gh_env = os.environ.get("ICLOUD_GITHUB_TOKEN_ENV") or att.get("github_token_env")
 
     send = data.get("send", {})
     allow = tuple(
@@ -191,4 +201,7 @@ def load_settings(path: Path | None = None) -> Settings:
         state_dir=_paths([state_dir])[0] if state_dir else default_config_dir(),
         timeout=float(server.get("timeout", 30)),
         ca_file=_paths([server["ca_file"]])[0] if server.get("ca_file") else None,
+        fetch_urls=fetch_urls,
+        github_token_command=str(gh_cmd) if gh_cmd else None,
+        github_token_env=str(gh_env) if gh_env else None,
     )

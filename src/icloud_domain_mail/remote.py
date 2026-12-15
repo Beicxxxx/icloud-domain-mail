@@ -6,9 +6,12 @@ Claude on the web, mobile or in cloud sessions can use the mailbox as a custom c
 Security model
 * One owner. The login page asks for an owner passphrase, read from ``passphrase_command``
   (e.g. a cloud secret store); it is never stored by this program.
-* Read and draft tools are always offered. Organising (move, flags, new folders) and sending are
-  off unless ``allow_organize`` / ``allow_send`` are set; sending also needs ``[send] enabled``.
+* Every tool except ``save_attachment`` is listed. Organising (move, flags, new folders) and sending
+  are refused at call time unless ``allow_organize`` / ``allow_send`` are set; sending also needs
+  ``[send] enabled``. They stay listed when off, because a client keeps the tool list it first saw.
   Saving attachments to the server's disk is never offered (``get_attachment`` returns the bytes).
+* Large attachments arrive through a one-time ``/upload/<token>`` link (``create_upload_url``) or
+  a server-side download (``attach_from_url``); see ``staging.py``.
 * OAuth 2.1 with dynamic client registration, PKCE (enforced by the SDK), redirect URIs limited
   to ``allowed_redirect_hosts``. Tokens are random; only their SHA-256 is kept on disk.
 * Changing the passphrase invalidates every token issued before.
@@ -82,6 +85,9 @@ REMOTE_TOOLS = frozenset(
         "create_draft",
         "draft_reply",
         "update_draft",
+        "create_upload_url",
+        "attach_from_url",
+        "list_uploads",
     }
 )
 ORGANIZE_TOOLS = frozenset({"move_message", "set_flags", "create_folder"})
@@ -112,6 +118,10 @@ class RemoteSettings:
         return urlparse(self.public_url).netloc
 
     def tool_names(self) -> frozenset[str]:
+        """Every tool listed remotely (switched-off ones are refused at call time)."""
+        return REMOTE_TOOLS | ORGANIZE_TOOLS | SEND_TOOLS
+
+    def enabled_tool_names(self) -> frozenset[str]:
         names = set(REMOTE_TOOLS)
         if self.allow_organize:
             names |= ORGANIZE_TOOLS

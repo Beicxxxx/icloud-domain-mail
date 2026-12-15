@@ -393,3 +393,20 @@ def test_send_with_upload_and_smtp_check(mailserver):
     sent = parse(mailserver.received[-1][2])
     names = [p.get_filename() for p in sent.iter_attachments()]
     assert names == ["a.txt"]
+
+
+def test_staged_upload_ids_attach_to_draft_and_send(mailserver, svc):
+    import base64
+    import hashlib
+
+    pdf = b"%PDF-1.7 staged " + bytes(range(256)) * 4000  # ~1 MB, too big to type inline
+    item, token = svc.reserve_upload("Li_2026_Yb.pdf")
+    svc.staging.accept(token, [pdf[:400_000], pdf[400_000:]])
+    out = svc.create_draft(
+        to=["x@example.com"], subject="staged draft", body="see attached", upload_ids=[item.upload_id]
+    )
+    assert out["attachments"] == ["Li_2026_Yb.pdf"]
+    draft = svc.search("drafts", subject="staged draft")["messages"][0]
+    part = svc.get_message(draft["id"])["attachments"][0]["part"]
+    got = base64.b64decode(svc.get_attachment(draft["id"], part)["content_base64"])
+    assert hashlib.sha256(got).hexdigest() == hashlib.sha256(pdf).hexdigest()

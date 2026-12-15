@@ -11,7 +11,8 @@ Most iCloud mail servers put the login address in `From:`. iCloud's IMAP/SMTP lo
 `@icloud.com` address, so mail goes out from that address, not from your own domain. This server keeps the two apart, and adds:
 
 - **Drafts first.** By default the assistant can read and save drafts. You review and send from Apple Mail.
-  The send tools are not even listed until you turn sending on.
+  The send tools refuse every call until you turn sending on. (They stay listed, because an MCP client keeps
+  the tool list it saw when it connected; hiding them stranded sessions after sending was turned on.)
 - **Guard rails for sending:** recipient allow-list, daily cap and idempotency keys, so a retried call never sends twice.
   Bcc never leaks into the delivered message. A copy is filed in *Sent Messages*.
 - **Correct threading:** `In-Reply-To`, a bounded `References` chain (RFC 5322), `Re:` handling (including `回复：`, `AW:`),
@@ -46,7 +47,27 @@ It took ideas from a review of existing projects:
 | `get_attachment` | Return one attachment's content (text, or base64 up to 10 MB) | No |
 | `move_message`, `set_flags` | Move (e.g. to archive/trash); read/flagged | Yes |
 | `create_folder` | Create a folder | Adds a folder |
-| `send_message`, `send_reply`, `send_draft` | Send mail. **Only listed when `[send] enabled = true`** | Sends mail |
+| `send_message`, `send_reply`, `send_draft` | Send mail. **Refused unless `[send] enabled = true`** | Sends mail |
+| `create_upload_url` | (remote mode) One-time HTTPS link to PUT/POST a large attachment's bytes; returns an `upload_id` | Stages a file for 2 h |
+| `attach_from_url` | Download an https file (public, or a private GitHub file with a token) and stage it | Stages a file for 2 h |
+| `list_uploads` | Staged files: name, size, sha256, ready, expiry | No |
+
+Drafts and sends take three kinds of attachment: `attachments` (local paths inside your attachment folders),
+`uploads` (small files as inline base64) and `upload_ids` (staged files). A model cannot type megabytes of
+base64 into a tool call, so stage anything larger than about 100 KB:
+
+```bash
+# 1. the assistant calls create_upload_url(filename="Beichen_Li_CV.pdf") and gets upload_url + upload_id
+curl -sS --fail -T Beichen_Li_CV.pdf "https://mail-mcp.example.com/upload/<token>"
+# 2. send_message(..., upload_ids=["up_..."])
+```
+
+The link works once, for 15 minutes; a staged file is usable for 2 hours and only by the client that made it.
+Files are capped at 20 MB each (iCloud's message limit) and 100 MB in total, kept in `state_dir/uploads`
+(mode 0700) and deleted on expiry or restart. `attach_from_url` fetches only public addresses (private,
+loopback and link-local IPs are refused on every redirect, and the connection is pinned to the checked IP).
+For private GitHub files set `[attachments] github_token_command` (or `github_token_env`) to a fine-grained
+read-only token; it is sent only to `api.github.com`. `[attachments] fetch_urls = false` turns the tool off.
 
 ## Setup
 
@@ -96,10 +117,11 @@ access_token_minutes = 60
 refresh_token_days = 30
 ```
 
-- Read and draft tools, plus `get_attachment` (returns the bytes; no file on the server). Drafts and sends
-  take `uploads` (base64 files) because a remote server has no access to your local files.
-- `allow_organize = true` adds `move_message`, `set_flags`, `create_folder`.
-- `allow_send = true` adds the send tools. It also needs `[send] enabled = true`, and the server refuses to
+- Every tool except `save_attachment` is listed (no files are written to the server's disk; `get_attachment`
+  returns the bytes). Drafts and sends take `uploads` and `upload_ids` (see above) because a remote server has
+  no access to your local files; `POST`/`PUT /upload/<token>` receives the bytes for `create_upload_url`.
+- `allow_organize = true` enables `move_message`, `set_flags`, `create_folder` (otherwise they refuse calls).
+- `allow_send = true` enables the send tools. It also needs `[send] enabled = true`, and the server refuses to
   start when sending is enabled without it. The allow-list, daily cap and idempotency keys still apply.
 - `passphrase_env` reads the passphrase from an environment variable instead of `passphrase_command`.
 - Behind a platform proxy that sets the caller's IP in a header (Fly.io: `Fly-Client-IP`), set
@@ -186,7 +208,9 @@ MIT
 部署步骤见 [docs/DEPLOY.zh.md](docs/DEPLOY.zh.md) 第 9、10 步。
 
 **默认只存草稿：** 不开启发信时，Claude 只能读信和把草稿存进 iCloud 的「草稿」文件夹，你在「邮件」App 里检查后自己发送；
-发信工具在这种情况下根本不会出现在 Claude 的工具列表里。开启后还有收件人白名单、每日上限和防重复发送。
+发信工具在这种情况下会拒绝每一次调用（工具仍然列出，因为客户端连上后会一直沿用当时的工具列表）。开启后还有收件人白名单、每日上限和防重复发送。
+大附件（PDF 等）不要用 base64 塞进工具调用：用 `create_upload_url` 拿一次性上传链接，`curl -T 文件 链接` 上传，
+或用 `attach_from_url` 让服务器自己下载（私有 GitHub 文件需配置只读 token），再把返回的 `upload_id` 填进 `upload_ids`。
 
 **快速上手（Windows）：**
 

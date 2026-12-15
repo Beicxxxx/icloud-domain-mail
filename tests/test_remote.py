@@ -130,7 +130,7 @@ def test_mcp_requires_token(app_env):
     assert meta.status_code == 200
 
 
-def test_full_sign_in_and_only_read_draft_tools(app_env):
+def test_full_sign_in_lists_every_remote_tool(app_env):
     client, *_ = app_env
     reg, verifier, login = _sign_in(client)
     assert login.status_code == 302 and login.headers["location"].startswith(REDIRECT)
@@ -145,7 +145,11 @@ def test_full_sign_in_and_only_read_draft_tools(app_env):
     session = init.headers.get("mcp-session-id")
     tools = _rpc_result(_mcp(client, tok["access_token"], "tools/list", session=session))
     names = {t["name"] for t in tools["result"]["tools"]}
-    assert names == REMOTE_TOOLS
+    # Switched-off tools stay listed (a client keeps its first tool list) and refuse at call time.
+    from icloud_domain_mail.remote import ORGANIZE_TOOLS, SEND_TOOLS
+
+    assert names == REMOTE_TOOLS | ORGANIZE_TOOLS | SEND_TOOLS
+    assert "save_attachment" not in names
 
 
 def test_wrong_passphrase_and_rate_limit(app_env):
@@ -264,14 +268,101 @@ def test_organize_and_send_tools_when_allowed(tmp_path):
         importlib.reload(server)
 
 
-def test_organize_only(tmp_path):
-    from icloud_domain_mail.remote import ORGANIZE_TOOLS
+def test_send_off_still_listed_but_refused(tmp_path):
+    from icloud_domain_mail.remote import ORGANIZE_TOOLS, SEND_TOOLS
 
     app, _ = _app(tmp_path, "allow_organize = true")
     try:
         with TestClient(app, base_url=PUBLIC) as client:
-            tools = _tool_names(client)
-        assert set(tools) == REMOTE_TOOLS | ORGANIZE_TOOLS
+            tok, session = _session(client)
+            tools = _rpc_result(_mcp(client, tok, "tools/list", session=session))["result"]["tools"]
+            assert {t["name"] for t in tools} == REMOTE_TOOLS | ORGANIZE_TOOLS | SEND_TOOLS
+            out = _call(client, tok, session, "send_message", {"body": "x", "to": ["a@b.c"]})
+            assert out["isError"] is True
+            assert "switched off" in out["content"][0]["text"]
+    finally:
+        importlib.reload(server)
+
+
+def _session(client):
+    reg, verifier, login = _sign_in(client)
+    tok = _token(client, reg, verifier, login)["access_token"]
+    init = _mcp(
+        client,
+        tok,
+        "initialize",
+        {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+    )
+    return tok, init.headers.get("mcp-session-id")
+
+
+def _call(client, tok, session, name, arguments):
+    r = _mcp(client, tok, "tools/call", {"name": name, "arguments": arguments}, session=session)
+    assert r.status_code == 200, r.text
+    return _rpc_result(r)["result"]
+
+
+def _payload(result):
+    if result.get("structuredContent"):
+        sc = result["structuredContent"]
+        return sc.get("result", sc)
+    return json.loads(result["content"][0]["text"])
+
+
+def test_upload_link_round_trip(tmp_path):
+    app, _ = _app(tmp_path)
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            tok, session = _session(client)
+            res = _call(client, tok, session, "create_upload_url", {"filename": "Beichen_Li_CV.pdf"})
+            assert not res.get("isError"), res
+            link = _payload(res)
+            assert link["upload_url"].startswith(f"{PUBLIC}/upload/")
+            path = urlparse(link["upload_url"]).path
+            pdf = b"%PDF-1.7 " + secrets.token_bytes(300_000)
+            r = client.put(path, content=pdf)
+            assert r.status_code == 200, r.text
+            info = r.json()
+            assert info["size"] == len(pdf) and info["sha256"] == hashlib.sha256(pdf).hexdigest()
+            assert info["content_type"] == "application/pdf"
+            # single use
+            assert client.put(path, content=b"again").status_code == 404
+            listed = _payload(_call(client, tok, session, "list_uploads", {"upload_id": link["upload_id"]}))
+            assert listed["ready"] is True and listed["filename"] == "Beichen_Li_CV.pdf"
+            # the staged bytes are what a send/draft would attach, for this client only
+            svc = server.service()
+            owner = next(i.owner for i in svc.staging._items.values())
+            assert owner.startswith("client:")
+            data, ctype, name = svc.staging.get(owner, link["upload_id"])
+            assert data == pdf and ctype == "application/pdf" and name == "Beichen_Li_CV.pdf"
+            with pytest.raises(ValueError):
+                svc.staging.get("client:someone-else", link["upload_id"])
+            # a bad token, and a link with nothing posted, are refused
+            assert client.post("/upload/not-a-token", content=b"x").status_code == 404
+    finally:
+        importlib.reload(server)
+
+
+def test_upload_link_size_limit(tmp_path):
+    app, _ = _app(tmp_path)
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            tok, session = _session(client)
+            link = _payload(_call(client, tok, session, "create_upload_url", {"filename": "big.bin"}))
+            server.service().staging.max_file = 1000
+            r = client.post(urlparse(link["upload_url"]).path, content=b"x" * 1001)
+            assert r.status_code == 413
+            assert server.service().staging._items == {}
+    finally:
+        importlib.reload(server)
+
+
+def test_upload_route_needs_no_oauth_but_mcp_does(tmp_path):
+    app, _ = _app(tmp_path)
+    try:
+        with TestClient(app, base_url=PUBLIC) as client:
+            assert client.put("/upload/" + "a" * 43, content=b"x").status_code == 404
+            assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
     finally:
         importlib.reload(server)
 
