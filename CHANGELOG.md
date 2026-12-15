@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+Large attachments: `create_upload_url` (remote mode) returns a one-time `/upload/<token>` link for the raw
+bytes, and `attach_from_url` downloads an https file on the server (public addresses only; private GitHub
+files with an optional read token). Both return an `upload_id` that drafts and sends take in `upload_ids`;
+`list_uploads` shows staged files. Staged files belong to the OAuth client that made them, expire after 2 hours,
+are capped at 20 MB each and 100 MB in total. Send and organise tools are now always listed and refuse calls
+while switched off: an MCP client keeps the tool list it first saw, so hiding them left sessions without send
+tools after sending was turned on.
+
 ## 0.4.0 (unreleased)
 
 New mail: `check_new_mail` returns what arrived since a caller's last check, once, with a separate

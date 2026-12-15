@@ -13,6 +13,8 @@ from starlette.applications import Starlette
 from .config import ConfigError, Settings
 from .remote import SCOPE, OwnerOAuthProvider, load_remote_settings
 
+audit = logging.getLogger("icloud-domain-mail.audit")
+
 # Attachments arrive base64-encoded inside JSON; iCloud accepts about 20 MB per message.
 MAX_BODY = 30 * 1024 * 1024
 
@@ -26,11 +28,15 @@ def build_app(config_path: Path | None, settings: Settings, provider: OwnerOAuth
     if rs.allow_send and not settings.send.enabled:
         raise ConfigError("[remote] allow_send = true also needs [send] enabled = true")
     provider = provider or OwnerOAuthProvider(rs)
+    if config_path is not None:
+        server._config_path = config_path  # the upload route and tools load the same config
     mcp = server.mcp
-    allowed = rs.tool_names()
+    listed = rs.tool_names()
     for t in list(mcp._tool_manager.list_tools()):
-        if t.name not in allowed:
+        if t.name not in listed:
             mcp.remove_tool(t.name)
+    server.GATES.update(send=rs.allow_send and settings.send.enabled, organize=rs.allow_organize)
+    server.UPLOAD_BASE_URL = rs.public_url
     mcp.settings.auth = AuthSettings(
         issuer_url=rs.public_url,
         resource_server_url=f"{rs.public_url}/mcp",
@@ -51,6 +57,41 @@ def build_app(config_path: Path | None, settings: Settings, provider: OwnerOAuth
         return PlainTextResponse("ok")
 
     mcp.custom_route("/healthz", methods=["GET"])(health)
+
+    async def upload(request):
+        """Receive the raw bytes for a create_upload_url link. The token in the path is the only key:
+        256 random bits, single use, 15 minutes."""
+        import anyio
+        from starlette.responses import JSONResponse
+
+        from .staging import StagingError
+
+        token = request.path_params.get("token", "")
+        store = server.service().staging
+        try:
+            item = store.claim_token(token)
+        except StagingError as e:
+            return JSONResponse({"error": str(e)}, status_code=404)
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > store.max_file:
+            store._drop(item.upload_id)
+            return JSONResponse({"error": f"file is larger than {store.max_file // (1024 * 1024)} MB"}, 413)
+        chunks: list[bytes] = []
+        size = 0
+        try:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > store.max_file:
+                    raise StagingError(f"file is larger than {store.max_file // (1024 * 1024)} MB")
+                chunks.append(chunk)
+            done = await anyio.to_thread.run_sync(store._write, item, chunks)
+        except StagingError as e:
+            store._drop(item.upload_id)
+            return JSONResponse({"error": str(e)}, status_code=413 if "larger" in str(e) else 400)
+        audit.info("upload %s received (%d bytes)", done.upload_id, done.size)
+        return JSONResponse(done.info())
+
+    mcp.custom_route("/upload/{token}", methods=["PUT", "POST"])(upload)
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[rs.host, "127.0.0.1:*", "localhost:*"],
@@ -78,7 +119,11 @@ def serve_http(config_path: Path | None, settings: Settings, host: str, port: in
             "new-mail notices on for %s via %s", ", ".join(ns.folders), ", ".join(ns.channels)
         )
     logging.getLogger("icloud-domain-mail").info(
-        "serving %s/mcp on %s:%s; tools: %s", rs.public_url, host, port, ", ".join(sorted(rs.tool_names()))
+        "serving %s/mcp on %s:%s; enabled tools: %s",
+        rs.public_url,
+        host,
+        port,
+        ", ".join(sorted(rs.enabled_tool_names())),
     )
     uvicorn.run(app, host=host, port=port, proxy_headers=False, server_header=False, log_level="warning")
 

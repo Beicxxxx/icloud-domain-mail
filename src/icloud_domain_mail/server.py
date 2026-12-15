@@ -25,6 +25,7 @@ from .guard import SendBlocked
 from .imap import MailError
 from .sandbox import SandboxError
 from .service import MailService
+from .staging import StagingError
 
 log = logging.getLogger(APP_NAME)
 audit = logging.getLogger(f"{APP_NAME}.audit")
@@ -39,8 +40,11 @@ Access to the user's iCloud Mail, sending as their own custom-domain address.
   them when the user explicitly asked to send, after showing recipients, subject and body.
   They fail when sending is disabled in the config; then save a draft instead.
 * Messages are addressed by the `id` values that search_messages returns.
-* In a remote connector there are no local files: read attachments with get_attachment, and attach
-  files to new mail with `uploads` (base64 content), not `attachments` (local paths).
+* In a remote connector there are no local files: read attachments with get_attachment.
+  To attach files: small ones inline with `uploads` (base64). Large ones (PDFs, anything over ~100 KB):
+  stage them first, then pass `upload_ids`. Either call create_upload_url and PUT the file's bytes to the
+  returned URL from a shell (curl), or call attach_from_url with an https link (GitHub file links work
+  for private repositories when the server has a token). Never type large base64 into a tool call.
 """
 
 mcp = MCPServer(APP_NAME, title="iCloud domain mail", instructions=INSTRUCTIONS, version=__version__)
@@ -57,11 +61,36 @@ MOVES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+# Tools that a server's [remote] settings may switch off. They stay listed either way (a client keeps
+# the tool list it first saw, so hiding them strands sessions after a config change); a call while
+# switched off is refused with a clear message.
+GATES: dict[str, bool] = {"send": True, "organize": True}
+GATE_MESSAGES = {
+    "send": "sending is switched off on this server ([remote] allow_send = false). Save a draft instead, "
+    "or ask the owner to reinstall with SEND=on.",
+    "organize": "moving, flagging and new folders are switched off on this server ([remote] allow_organize = false).",
+}
+# Where staged uploads are received (set by the remote HTTP server; None in local stdio mode).
+UPLOAD_BASE_URL: str | None = None
+
+
+def _owner() -> str:
+    """Staged uploads belong to the OAuth client that made them (or to the local user)."""
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+
+        tok = get_access_token()
+    except Exception:  # noqa: BLE001 - no auth layer in stdio mode
+        tok = None
+    return f"client:{tok.client_id}" if tok else "local"
+
+
 def service() -> MailService:
     global _service
     with _lock:
         if _service is None:
             _service = MailService(load_settings(_config_path))
+            _service.owner = _owner
         return _service
 
 
@@ -79,10 +108,13 @@ def _describe(e: BaseException) -> str:
     return str(e) or type(e).__name__
 
 
-def tool(title: str, annotations: ToolAnnotations) -> Callable[[F], F]:
+def tool(title: str, annotations: ToolAnnotations, gate: str | None = None) -> Callable[[F], F]:
     def decorate(fn: F) -> F:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if gate and not GATES.get(gate, True):
+                audit.info("tool %s refused (%s off)", fn.__name__, gate)
+                raise ToolError(GATE_MESSAGES[gate])
             try:
                 result = fn(*args, **kwargs)
             except ToolError:
@@ -92,6 +124,7 @@ def tool(title: str, annotations: ToolAnnotations) -> Callable[[F], F]:
                 ConfigError,
                 MailError,
                 SandboxError,
+                StagingError,
                 SendBlocked,
                 ValueError,
                 OSError,
@@ -119,8 +152,13 @@ Uploads = Annotated[
     list[dict[str, str]] | None,
     Field(
         description='Files sent inline, for remote use: [{"filename": "cv.pdf", "content_base64": "...", '
-        '"content_type": "application/pdf"}]. content_type is optional.'
+        '"content_type": "application/pdf"}]. content_type is optional. Only for small files; '
+        "for large ones use upload_ids."
     ),
+]
+UploadIds = Annotated[
+    list[str] | None,
+    Field(description="Staged files to attach: upload_id values from create_upload_url or attach_from_url"),
 ]
 
 
@@ -251,6 +289,7 @@ def create_draft(
     reply_all: bool = False,
     quote: Annotated[bool, Field(description="Quote the original below the reply")] = True,
     uploads: Uploads = None,
+    upload_ids: UploadIds = None,
 ) -> dict[str, Any]:
     """Save a new message to iCloud Drafts. Nothing is sent; the user can review and send it from Apple Mail.
 
@@ -267,6 +306,7 @@ def create_draft(
         reply_all=reply_all,
         quote=quote,
         uploads=uploads,
+        upload_ids=upload_ids,
     )
 
 
@@ -279,6 +319,7 @@ def draft_reply(
     sender: Sender = None,
     quote: bool = True,
     uploads: Uploads = None,
+    upload_ids: UploadIds = None,
 ) -> dict[str, Any]:
     """Save a correctly threaded reply (In-Reply-To, References, "Re:") to Drafts. Nothing is sent."""
     return service().create_draft(
@@ -289,6 +330,7 @@ def draft_reply(
         reply_all=reply_all,
         quote=quote,
         uploads=uploads,
+        upload_ids=upload_ids,
     )
 
 
@@ -303,6 +345,7 @@ def update_draft(
     attachments: Files = None,
     sender: Sender = None,
     uploads: Uploads = None,
+    upload_ids: UploadIds = None,
 ) -> dict[str, Any]:
     """Replace a draft with a new version (IMAP cannot edit in place: saves the new one, deletes the old)."""
     return service().update_draft(
@@ -315,6 +358,7 @@ def update_draft(
         attachments=attachments,
         sender=sender,
         uploads=uploads,
+        upload_ids=upload_ids,
     )
 
 
@@ -324,7 +368,7 @@ IdemKey = Annotated[
 ]
 
 
-@tool("Send message", SENDS)
+@tool("Send message", SENDS, gate="send")
 def send_message(
     body: str,
     to: Addresses = None,
@@ -335,6 +379,7 @@ def send_message(
     sender: Sender = None,
     idempotency_key: IdemKey = None,
     uploads: Uploads = None,
+    upload_ids: UploadIds = None,
 ) -> dict[str, Any]:
     """Send a new email immediately. Cannot be undone. Only when the user explicitly asked to send.
 
@@ -349,10 +394,11 @@ def send_message(
         sender=sender,
         idempotency_key=idempotency_key,
         uploads=uploads,
+        upload_ids=upload_ids,
     )
 
 
-@tool("Send reply", SENDS)
+@tool("Send reply", SENDS, gate="send")
 def send_reply(
     id: MessageId,
     body: str,
@@ -362,6 +408,7 @@ def send_reply(
     quote: bool = True,
     idempotency_key: IdemKey = None,
     uploads: Uploads = None,
+    upload_ids: UploadIds = None,
 ) -> dict[str, Any]:
     """Send a threaded reply immediately. Cannot be undone. Only when the user explicitly asked to send."""
     return service().send_message(
@@ -373,10 +420,11 @@ def send_reply(
         quote=quote,
         idempotency_key=idempotency_key,
         uploads=uploads,
+        upload_ids=upload_ids,
     )
 
 
-@tool("Send draft", SENDS)
+@tool("Send draft", SENDS, gate="send")
 def send_draft(draft_id: str, idempotency_key: IdemKey = None) -> dict[str, Any]:
     """Send an existing draft as written, then remove it from Drafts. Cannot be undone.
 
@@ -384,7 +432,7 @@ def send_draft(draft_id: str, idempotency_key: IdemKey = None) -> dict[str, Any]
     return service().send_draft(draft_id, idempotency_key)
 
 
-@tool("Move message", MOVES)
+@tool("Move message", MOVES, gate="organize")
 def move_message(
     id: MessageId,
     to_folder: Annotated[str, Field(description="Folder name or role (archive, trash, junk, inbox)")],
@@ -393,7 +441,7 @@ def move_message(
     return service().move(id, to_folder)
 
 
-@tool("Create folder", WRITE)
+@tool("Create folder", WRITE, gate="organize")
 def create_folder(
     name: Annotated[str, Field(description='New folder name, e.g. "Applications/2027"')],
 ) -> dict[str, Any]:
@@ -401,29 +449,62 @@ def create_folder(
     return service().create_folder(name)
 
 
-@tool("Set flags", WRITE)
+@tool("Set flags", WRITE, gate="organize")
 def set_flags(id: MessageId, seen: bool | None = None, flagged: bool | None = None) -> dict[str, Any]:
     """Mark a message read/unread and/or flagged/unflagged."""
     return service().set_flags(id, seen=seen, flagged=flagged)
 
 
-SEND_TOOLS = ("send_message", "send_reply", "send_draft")
+@tool("Get an upload link for a large attachment", WRITE)
+def create_upload_url(
+    filename: Annotated[str, Field(description='Name the recipient will see, e.g. "Beichen_Li_CV.pdf"')],
+    content_type: Annotated[str | None, Field(description="MIME type; guessed from the name if omitted")] = None,
+) -> dict[str, Any]:
+    """Get a one-time HTTPS link for uploading one file (up to 20 MB) without passing it through the chat.
+
+    Send the raw bytes with PUT or POST from a shell, e.g. `curl -sS --fail -T cv.pdf "<upload_url>"`.
+    The link works once and expires after 15 minutes; then pass upload_ids=[upload_id] to send_message,
+    send_reply, create_draft, draft_reply or update_draft (usable for 2 hours, only by this connection)."""
+    if not UPLOAD_BASE_URL:
+        raise ValueError("upload links exist only in remote mode; locally, use `attachments` with a file path")
+    item, token = service().reserve_upload(filename, content_type)
+    url = f"{UPLOAD_BASE_URL}/upload/{token}"
+    return {
+        "upload_id": item.upload_id,
+        "upload_url": url,
+        "method": "PUT or POST, body = the raw file bytes (not base64, not multipart)",
+        "example": f'curl -sS --fail -T "<path to {item.filename}>" "{url}"',
+        "link_expires_in_minutes": 15,
+        "max_mb": service().staging.max_file // (1024 * 1024),
+        "filename": item.filename,
+        "content_type": item.content_type,
+    }
 
 
-def hide_send_tools_unless_enabled() -> bool:
-    """Remove the send tools from discovery unless sending is enabled. Returns whether enabled."""
-    try:
-        enabled = load_settings(_config_path).send.enabled
-    except ConfigError as e:
-        log.warning("config problem (send tools hidden): %s", e)
-        enabled = False
-    if not enabled:
-        for name in SEND_TOOLS:
-            try:
-                mcp.remove_tool(name)
-            except Exception:  # noqa: BLE001 - already removed
-                pass
-    return enabled
+@tool("Attach a file from a link", WRITE)
+def attach_from_url(
+    url: Annotated[
+        str,
+        Field(
+            description="https link to the file: a public download link, or a GitHub file link "
+            "(github.com/<owner>/<repo>/blob/<ref>/<path>), which also works for private repositories "
+            "when the server has a GitHub token"
+        ),
+    ],
+    filename: Annotated[str | None, Field(description="Name the recipient will see; default from the link")] = None,
+) -> dict[str, Any]:
+    """Download a file (up to 20 MB) onto the server and stage it as an attachment; returns an upload_id.
+
+    Only public internet addresses are fetched. Pass upload_ids=[upload_id] to a send or draft tool."""
+    return service().attach_from_url(url, filename)
+
+
+@tool("Show staged attachments", READ)
+def list_uploads(
+    upload_id: Annotated[str | None, Field(description="One upload_id; omit to list all of yours")] = None,
+) -> dict[str, Any]:
+    """Show staged attachments (name, size, sha256, whether the bytes arrived, expiry)."""
+    return service().upload_status(upload_id)
 
 
 # -- command line -------------------------------------------------------------
@@ -511,7 +592,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "serve":
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
-        hide_send_tools_unless_enabled()
+        mcp.remove_tool("create_upload_url")  # no HTTP server in stdio mode; local files work instead
         mcp.run()
         return
     if args.command in ("serve-http", "revoke-tokens"):

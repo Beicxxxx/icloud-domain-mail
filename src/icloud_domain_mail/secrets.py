@@ -78,6 +78,27 @@ def get_password(settings: Settings) -> str:
         return secret
 
 
+def get_github_token(settings: Settings) -> str | None:
+    """The optional GitHub read token for attach_from_url, or None when none is configured."""
+    if not (settings.github_token_command or settings.github_token_env):
+        return None
+    key = f"github|{settings.github_token_command}|{settings.github_token_env}"
+    with _lock:
+        if key in _cache:
+            return _cache[key]
+        if settings.github_token_command:
+            token = _run_command(settings.github_token_command)
+        else:
+            token = os.environ.get(settings.github_token_env or "", "")
+            if not token:
+                raise ConfigError(f"environment variable {settings.github_token_env} is empty")
+        token = token.strip()
+        if not token or any(c in token for c in "\r\n\0 "):
+            raise ConfigError("the GitHub token is empty or contains whitespace")
+        _cache[key] = token
+        return token
+
+
 def store_password(login: str, secret: str) -> None:
     _keyring().set_password(KEYRING_SERVICE, login, secret.strip())
 
