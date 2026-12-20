@@ -1,6 +1,6 @@
 [project]
 name = "icloud-domain-mail"
-version = "0.6.0"
+version = "0.7.0"
 description = "Local MCP server for iCloud Mail: custom-domain sender, correct threading, drafts first"
 readme = "README.md"
 license = "MIT"
@@ -21,6 +21,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "keyring>=25",
     "tzdata>=2024.1",
+    "holidays>=0.60",
 ]
 
 [project.scripts]

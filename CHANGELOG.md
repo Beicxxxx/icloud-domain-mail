@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+Send rules (`[send_rules] enabled = true` or `ICLOUD_SEND_RULES=on`, off by default): sends and scheduled sends to
+anyone but your own addresses are refused outside the recipient's local window (Mon 10-15, Tue-Thu 8-15, Fri 8-12),
+on weekends and public holidays (`holidays` package, region from the time zone or `holiday_region`), at :00/:30 for
+scheduled times, and with non-ASCII or over-5 MB attachments. The error names the next allowed time. Send tools take
+`timezone` (required with the rules on), `holiday_region` and `rules_override` (reason; skips the time rules,
+logged). New dependency `holidays`.
+
 ## 0.6.0 (unreleased)
 
 Scheduled sending: `send_message`, `send_reply` and `send_draft` take `send_at` (ISO 8601) and `timezone` (IANA).

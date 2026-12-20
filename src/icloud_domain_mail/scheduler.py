@@ -224,6 +224,7 @@ def public(meta: dict[str, Any]) -> dict[str, Any]:
         "in_reply_to",
         "message_id",
         "source",
+        "send_rules",
         "attempts",
         "error",
         "sent_at",

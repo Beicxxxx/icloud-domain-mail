@@ -89,6 +89,7 @@ class Settings:
     github_token_command: str | None = None  # read token for private GitHub files (attach_from_url)
     github_token_env: str | None = None
     schedule_max_late_minutes: int = 180  # a scheduled send later than this (server was down) is held, not sent
+    send_rules: bool = False  # [send_rules] enabled: enforce send_rules.py (window, holidays, :00/:30, attachments)
 
     @property
     def default_sender(self) -> Sender:
@@ -186,6 +187,13 @@ def load_settings(path: Path | None = None) -> Settings:
     server = data.get("server", {})
     state_dir = data.get("state_dir")
 
+    rules = data.get("send_rules", {})
+    rules_on = rules.get("enabled", False)
+    if os.environ.get("ICLOUD_SEND_RULES") is not None:
+        rules_on = os.environ["ICLOUD_SEND_RULES"].strip().lower() in {"1", "true", "yes", "on"}
+    if not isinstance(rules_on, bool):
+        raise ConfigError("send_rules.enabled must be true or false")
+
     schedule = data.get("schedule", {})
     max_late = schedule.get("max_late_minutes", 180)
     if os.environ.get("ICLOUD_SCHEDULE_MAX_LATE_MINUTES"):
@@ -216,4 +224,5 @@ def load_settings(path: Path | None = None) -> Settings:
         github_token_command=str(gh_cmd) if gh_cmd else None,
         github_token_env=str(gh_env) if gh_env else None,
         schedule_max_late_minutes=max_late,
+        send_rules=rules_on,
     )
