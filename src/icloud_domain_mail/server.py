@@ -24,6 +24,7 @@ from .config import APP_NAME, ConfigError, Settings, default_config_path, load_s
 from .guard import SendBlocked
 from .imap import MailError
 from .sandbox import SandboxError
+from .scheduler import ScheduleError
 from .service import MailService
 from .staging import StagingError
 
@@ -39,6 +40,11 @@ Access to the user's iCloud Mail, sending as their own custom-domain address.
 * send_message, send_reply and send_draft deliver real mail that cannot be recalled. Only call
   them when the user explicitly asked to send, after showing recipients, subject and body.
   They fail when sending is disabled in the config; then save a draft instead.
+* Scheduled sending: give send_message, send_reply or send_draft a `send_at` (and `timezone`) to have
+  the server send it later, e.g. in the recipient's working hours. The message is built at once and
+  sent by the server at that time, even when no chat is open. Scheduling is the same decision as
+  sending: only with the user's explicit approval of that message and its time. list_scheduled shows
+  the queue; cancel_scheduled stops one and, by default, puts it back into Drafts.
 * Messages are addressed by the `id` values that search_messages returns.
 * In a remote connector there are no local files: read attachments with get_attachment.
   To attach files: small ones inline with `uploads` (base64). Large ones (PDFs, anything over ~100 KB):
@@ -51,6 +57,7 @@ mcp = MCPServer(APP_NAME, title="iCloud domain mail", instructions=INSTRUCTIONS,
 
 _config_path: Path | None = None
 _service: MailService | None = None
+_scheduler = None
 _lock = threading.Lock()
 
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
@@ -126,6 +133,7 @@ def tool(title: str, annotations: ToolAnnotations, gate: str | None = None) -> C
                 SandboxError,
                 StagingError,
                 SendBlocked,
+                ScheduleError,
                 ValueError,
                 OSError,
                 imaplib.IMAP4.error,
@@ -366,6 +374,19 @@ IdemKey = Annotated[
     str | None,
     Field(description="Any unique string; repeating a call with the same key never sends twice"),
 ]
+SendAt = Annotated[
+    str | None,
+    Field(
+        description='Send later instead of now: ISO 8601 date and time, e.g. "2026-12-22T09:00" with '
+        'timezone, or with an offset, "2026-12-22T09:00+00:00". Up to 60 days ahead. Omit to send now.'
+    ),
+]
+TimeZone = Annotated[
+    str | None,
+    Field(
+        description='IANA time zone for send_at, e.g. "Europe/London" (the recipient\'s, to hit their working hours)'
+    ),
+]
 
 
 @tool("Send message", SENDS, gate="send")
@@ -380,10 +401,28 @@ def send_message(
     idempotency_key: IdemKey = None,
     uploads: Uploads = None,
     upload_ids: UploadIds = None,
+    send_at: SendAt = None,
+    timezone: TimeZone = None,
 ) -> dict[str, Any]:
-    """Send a new email immediately. Cannot be undone. Only when the user explicitly asked to send.
+    """Send a new email now, or at send_at. Cannot be undone once sent. Only when the user explicitly asked to send.
 
-    Fails if sending is disabled, a recipient is outside the allow-list, or the daily cap is reached."""
+    Fails if sending is disabled, a recipient is outside the allow-list, or the daily cap is reached.
+    With send_at the message is built now and the server sends it then (cancel_scheduled stops it)."""
+    if send_at:
+        return service().schedule_message(
+            send_at=send_at,
+            timezone=timezone,
+            body=body,
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            attachments=attachments,
+            sender=sender,
+            idempotency_key=idempotency_key,
+            uploads=uploads,
+            upload_ids=upload_ids,
+        )
     return service().send_message(
         body=body,
         to=to,
@@ -409,8 +448,26 @@ def send_reply(
     idempotency_key: IdemKey = None,
     uploads: Uploads = None,
     upload_ids: UploadIds = None,
+    send_at: SendAt = None,
+    timezone: TimeZone = None,
 ) -> dict[str, Any]:
-    """Send a threaded reply immediately. Cannot be undone. Only when the user explicitly asked to send."""
+    """Send a threaded reply now, or at send_at. Cannot be undone once sent. Only when the user explicitly asked.
+
+    With send_at the reply (threading headers, quote, attachments) is built now and the server sends it then."""
+    if send_at:
+        return service().schedule_message(
+            send_at=send_at,
+            timezone=timezone,
+            body=body,
+            attachments=attachments,
+            sender=sender,
+            reply_to_id=id,
+            reply_all=reply_all,
+            quote=quote,
+            idempotency_key=idempotency_key,
+            uploads=uploads,
+            upload_ids=upload_ids,
+        )
     return service().send_message(
         body=body,
         attachments=attachments,
@@ -425,11 +482,54 @@ def send_reply(
 
 
 @tool("Send draft", SENDS, gate="send")
-def send_draft(draft_id: str, idempotency_key: IdemKey = None) -> dict[str, Any]:
-    """Send an existing draft as written, then remove it from Drafts. Cannot be undone.
+def send_draft(
+    draft_id: str, idempotency_key: IdemKey = None, send_at: SendAt = None, timezone: TimeZone = None
+) -> dict[str, Any]:
+    """Send an existing draft as written (now, or at send_at), then remove it from Drafts. Cannot be undone once sent.
 
-    The draft's From must be one of the configured senders."""
+    The draft's From must be one of the configured senders. With send_at the draft is copied into the schedule
+    and removed from Drafts at once; cancel_scheduled puts it back."""
+    if send_at:
+        return service().schedule_draft(draft_id, send_at, timezone, idempotency_key)
     return service().send_draft(draft_id, idempotency_key)
+
+
+@tool("List scheduled sends", READ)
+def list_scheduled(
+    include_finished: Annotated[
+        bool, Field(description="Also show sent, failed, late, uncertain and cancelled items (kept 30 days)")
+    ] = False,
+) -> dict[str, Any]:
+    """Show messages waiting to be sent at a set time, with recipients, subject, send time and status."""
+    return service().list_scheduled(include_finished)
+
+
+@tool("Cancel a scheduled send", WRITE)
+def cancel_scheduled(
+    schedule_id: Annotated[str, Field(description="The id from list_scheduled or from the scheduling call")],
+    keep_as_draft: Annotated[bool, Field(description="Put the message back into Drafts (default true)")] = True,
+) -> dict[str, Any]:
+    """Stop a scheduled message before it is sent. By default it goes back to Drafts, so nothing is lost."""
+    return service().cancel_scheduled(schedule_id, keep_as_draft)
+
+
+def start_scheduler(notify: Callable[[str, str], None] | None = None) -> None:
+    """Start the background sender for scheduled messages (once per process)."""
+    global _scheduler
+    from .scheduler import start_in_background
+
+    with _lock:
+        if _scheduler is not None:
+            return
+    try:
+        svc = service()
+    except ConfigError as e:
+        log.warning("scheduled sending not started: %s", e)
+        return
+    with _lock:
+        if _scheduler is None:
+            _scheduler = start_in_background(svc, notify=notify)
+            log.info("scheduled sending on; queue in %s", svc.schedule.dir)
 
 
 @tool("Move message", MOVES, gate="organize")
@@ -593,6 +693,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "serve":
         logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
         mcp.remove_tool("create_upload_url")  # no HTTP server in stdio mode; local files work instead
+        start_scheduler()  # scheduled messages go out only while this process runs
         mcp.run()
         return
     if args.command in ("serve-http", "revoke-tokens"):

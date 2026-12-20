@@ -118,6 +118,11 @@ def serve_http(config_path: Path | None, settings: Settings, host: str, port: in
         logging.getLogger("icloud-domain-mail").info(
             "new-mail notices on for %s via %s", ", ".join(ns.folders), ", ".join(ns.channels)
         )
+    from . import server
+    from .notify import send_notice
+
+    # Scheduled sending runs whenever the server runs; outcomes go to the notice channels when set up.
+    server.start_scheduler(notify=(lambda title, body: send_notice(ns, title, body)) if ns.enabled else None)
     logging.getLogger("icloud-domain-mail").info(
         "serving %s/mcp on %s:%s; enabled tools: %s",
         rs.public_url,

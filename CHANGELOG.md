@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+Scheduled sending: `send_message`, `send_reply` and `send_draft` take `send_at` (ISO 8601) and `timezone` (IANA).
+The message is built at once and kept in `state_dir/scheduled/`; a background thread in the running server
+(`serve-http` or stdio) sends it at that time. Exactly once across processes (O_EXCL claim file, `sending` status
+before submission, `uncertain` after a crash, never retried); retries every 5 minutes only for errors that prove
+nothing was submitted; held as `late` past `[schedule] max_late_minutes` (default 180). New tools
+`list_scheduled` and `cancel_scheduled` (puts the message back into Drafts). Outcomes go to the `[notify]`
+channels. New dependency `tzdata`, for time zones on Windows and slim containers.
+
 ## 0.5.0 (unreleased)
 
 Large attachments: `create_upload_url` (remote mode) returns a one-time `/upload/<token>` link for the raw

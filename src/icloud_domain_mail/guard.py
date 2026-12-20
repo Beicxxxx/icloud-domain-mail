@@ -68,8 +68,9 @@ class SendLedger:
         data["keys"] = {k: v for k, v in data.get("keys", {}).items() if v.get("at", "") >= cutoff}
         return data
 
-    def check(self, policy: SendPolicy, recipients: list[str], idempotency_key: str | None) -> dict | None:
-        """Raise SendBlocked if not allowed; return a previous result for a repeated key."""
+    @staticmethod
+    def check_policy(policy: SendPolicy, recipients: list[str]) -> None:
+        """Raise SendBlocked unless sending is on and every recipient is allowed (no cap, no key)."""
         if not policy.enabled:
             raise SendBlocked(
                 "sending is disabled. A draft was not sent. Save a draft instead, or ask the user "
@@ -80,6 +81,10 @@ class SendLedger:
         blocked = [r for r in recipients if not recipient_allowed(r, policy.allow_recipients)]
         if blocked:
             raise SendBlocked(f"recipients not in the send allow-list: {', '.join(blocked)}")
+
+    def check(self, policy: SendPolicy, recipients: list[str], idempotency_key: str | None) -> dict | None:
+        """Raise SendBlocked if not allowed; return a previous result for a repeated key."""
+        self.check_policy(policy, recipients)
         with self._lock:
             data = self._prune(self._load())
             if idempotency_key and idempotency_key in data["keys"]:
