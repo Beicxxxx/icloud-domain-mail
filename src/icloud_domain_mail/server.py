@@ -25,6 +25,7 @@ from .guard import SendBlocked
 from .imap import MailError
 from .sandbox import SandboxError
 from .scheduler import ScheduleError
+from .send_rules import RuleViolation
 from .service import MailService
 from .staging import StagingError
 
@@ -45,6 +46,11 @@ Access to the user's iCloud Mail, sending as their own custom-domain address.
   sent by the server at that time, even when no chat is open. Scheduling is the same decision as
   sending: only with the user's explicit approval of that message and its time. list_scheduled shows
   the queue; cancel_scheduled stops one and, by default, puts it back into Drafts.
+* Send rules: when get_capabilities shows send_rules "on", every send and scheduled send needs
+  `timezone` = the RECIPIENT's IANA zone, and is refused outside their local window (Mon 10:00-15:00,
+  Tue-Thu 08:00-15:00, Fri 08:00-12:00), on weekends and public holidays, at :00 or :30 for scheduled
+  times, and with attachments that are non-ASCII named or over 5 MB. The refusal names the next allowed
+  time. Use rules_override only when the user explicitly asked to break the time rules for that message.
 * Messages are addressed by the `id` values that search_messages returns.
 * In a remote connector there are no local files: read attachments with get_attachment.
   To attach files: small ones inline with `uploads` (base64). Large ones (PDFs, anything over ~100 KB):
@@ -134,6 +140,7 @@ def tool(title: str, annotations: ToolAnnotations, gate: str | None = None) -> C
                 StagingError,
                 SendBlocked,
                 ScheduleError,
+                RuleViolation,
                 ValueError,
                 OSError,
                 imaplib.IMAP4.error,
@@ -384,7 +391,19 @@ SendAt = Annotated[
 TimeZone = Annotated[
     str | None,
     Field(
-        description='IANA time zone for send_at, e.g. "Europe/London" (the recipient\'s, to hit their working hours)'
+        description='The recipient\'s IANA time zone, e.g. "Europe/London". Used for send_at, and required on '
+        "every send when the server's send rules are on (see get_capabilities)"
+    ),
+]
+HolidayRegion = Annotated[
+    str | None,
+    Field(description='Public-holiday region when the time zone does not tell it, e.g. "CN", "GB", "CA-QC"'),
+]
+RulesOverride = Annotated[
+    str | None,
+    Field(
+        description="Skip the send-time rules (window, weekend, holiday, :00/:30) for this one message. Only when "
+        "the user explicitly asked for that; give their reason or words. Logged. Attachment rules still apply."
     ),
 ]
 
@@ -403,6 +422,8 @@ def send_message(
     upload_ids: UploadIds = None,
     send_at: SendAt = None,
     timezone: TimeZone = None,
+    holiday_region: HolidayRegion = None,
+    rules_override: RulesOverride = None,
 ) -> dict[str, Any]:
     """Send a new email now, or at send_at. Cannot be undone once sent. Only when the user explicitly asked to send.
 
@@ -422,6 +443,8 @@ def send_message(
             idempotency_key=idempotency_key,
             uploads=uploads,
             upload_ids=upload_ids,
+            holiday_region=holiday_region,
+            rules_override=rules_override,
         )
     return service().send_message(
         body=body,
@@ -434,6 +457,9 @@ def send_message(
         idempotency_key=idempotency_key,
         uploads=uploads,
         upload_ids=upload_ids,
+        timezone=timezone,
+        holiday_region=holiday_region,
+        rules_override=rules_override,
     )
 
 
@@ -450,6 +476,8 @@ def send_reply(
     upload_ids: UploadIds = None,
     send_at: SendAt = None,
     timezone: TimeZone = None,
+    holiday_region: HolidayRegion = None,
+    rules_override: RulesOverride = None,
 ) -> dict[str, Any]:
     """Send a threaded reply now, or at send_at. Cannot be undone once sent. Only when the user explicitly asked.
 
@@ -467,6 +495,8 @@ def send_reply(
             idempotency_key=idempotency_key,
             uploads=uploads,
             upload_ids=upload_ids,
+            holiday_region=holiday_region,
+            rules_override=rules_override,
         )
     return service().send_message(
         body=body,
@@ -478,20 +508,28 @@ def send_reply(
         idempotency_key=idempotency_key,
         uploads=uploads,
         upload_ids=upload_ids,
+        timezone=timezone,
+        holiday_region=holiday_region,
+        rules_override=rules_override,
     )
 
 
 @tool("Send draft", SENDS, gate="send")
 def send_draft(
-    draft_id: str, idempotency_key: IdemKey = None, send_at: SendAt = None, timezone: TimeZone = None
+    draft_id: str,
+    idempotency_key: IdemKey = None,
+    send_at: SendAt = None,
+    timezone: TimeZone = None,
+    holiday_region: HolidayRegion = None,
+    rules_override: RulesOverride = None,
 ) -> dict[str, Any]:
     """Send an existing draft as written (now, or at send_at), then remove it from Drafts. Cannot be undone once sent.
 
     The draft's From must be one of the configured senders. With send_at the draft is copied into the schedule
     and removed from Drafts at once; cancel_scheduled puts it back."""
     if send_at:
-        return service().schedule_draft(draft_id, send_at, timezone, idempotency_key)
-    return service().send_draft(draft_id, idempotency_key)
+        return service().schedule_draft(draft_id, send_at, timezone, idempotency_key, holiday_region, rules_override)
+    return service().send_draft(draft_id, idempotency_key, timezone, holiday_region, rules_override)
 
 
 @tool("List scheduled sends", READ)

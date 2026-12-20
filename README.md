@@ -100,6 +100,26 @@ recipients are allowed; the daily cap is counted when the message goes out. The 
 max_late_minutes = 180   # or ICLOUD_SCHEDULE_MAX_LATE_MINUTES
 ```
 
+## Send rules (optional)
+
+`[send_rules] enabled = true` (or `ICLOUD_SEND_RULES=on`) makes the server refuse, with a clear error and the next
+allowed time, any send or scheduled send to someone other than your own addresses that breaks these rules
+(`src/icloud_domain_mail/send_rules.py`):
+
+1. inside the recipient's local window: Mon 10:00-15:00, Tue-Thu 08:00-15:00, Fri 08:00-12:00;
+2. scheduled times not at :00 or :30;
+3. not on a weekend or a public holiday of the recipient's country (the `holidays` package; country from the
+   time zone via `zone.tab`, state for Australian and Canadian zones; `holiday_region` such as `CA-QC` overrides);
+4. attachments with plain ASCII names, at most 5 MB each.
+
+With the rules on, every send needs `timezone` = the recipient's time zone. `rules_override="<reason>"` skips
+rules 1-3 for one message (logged and stored with it); rule 4 always applies.
+
+```toml
+[send_rules]
+enabled = true
+```
+
 ## Setup
 
 1. Create an **app-specific password** at [account.apple.com](https://account.apple.com) → Sign-In and Security →
