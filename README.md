@@ -23,7 +23,7 @@ Most iCloud mail servers put the login address in `From:`. iCloud's IMAP/SMTP lo
   fails instead of hitting the wrong message.
 - **Credentials in the OS keyring** (Windows Credential Manager, macOS Keychain), a `password_command`, or an env var.
   Never in the config file, never in logs or tool output.
-- Works on **Windows, macOS and Linux**. Two runtime dependencies: `mcp` and `keyring`. No telemetry. It only talks to iCloud.
+- Works on **Windows, macOS and Linux**. Three runtime dependencies: `mcp`, `keyring` and `tzdata` (time zones for scheduled sending). No telemetry. It only talks to iCloud.
 
 It took ideas from a review of existing projects:
 [ThomasCrouzet/icloud-mcp](https://github.com/ThomasCrouzet/icloud-mcp) (permission gating, references chain),
@@ -47,7 +47,9 @@ It took ideas from a review of existing projects:
 | `get_attachment` | Return one attachment's content (text, or base64 up to 10 MB) | No |
 | `move_message`, `set_flags` | Move (e.g. to archive/trash); read/flagged | Yes |
 | `create_folder` | Create a folder | Adds a folder |
-| `send_message`, `send_reply`, `send_draft` | Send mail. **Refused unless `[send] enabled = true`** | Sends mail |
+| `send_message`, `send_reply`, `send_draft` | Send mail now, or later with `send_at` (+ `timezone`). **Refused unless `[send] enabled = true`** | Sends mail |
+| `list_scheduled` | Messages waiting for their send time (optionally finished ones too) | No |
+| `cancel_scheduled` | Stop a scheduled message; by default it goes back to Drafts | Cancels a send, adds a draft |
 | `create_upload_url` | (remote mode) One-time HTTPS link to PUT/POST a large attachment's bytes; returns an `upload_id` | Stages a file for 2 h |
 | `attach_from_url` | Download an https file (public, or a private GitHub file with a token) and stage it | Stages a file for 2 h |
 | `list_uploads` | Staged files: name, size, sha256, ready, expiry | No |
@@ -68,6 +70,35 @@ Files are capped at 20 MB each (iCloud's message limit) and 100 MB in total, kep
 loopback and link-local IPs are refused on every redirect, and the connection is pinned to the checked IP).
 For private GitHub files set `[attachments] github_token_command` (or `github_token_env`) to a fine-grained
 read-only token; it is sent only to `api.github.com`. `[attachments] fetch_urls = false` turns the tool off.
+
+## Scheduled sending
+
+`send_message`, `send_reply` and `send_draft` take `send_at` (ISO 8601) and `timezone` (IANA name), e.g.
+`send_reply(id=..., body=..., send_at="2026-12-22T09:00", timezone="Europe/London")` to land in the recipient's
+working hours. The message is built at once (recipients, threading headers, quote, attachments; staged uploads are
+copied, so their 2-hour expiry does not matter) and kept in `state_dir/scheduled/`. A background thread in the
+running server sends it at that time, so in remote mode it goes out with no chat open. The reply returns the id,
+the time in UTC and in the zone you gave, and how to cancel. Scheduling checks that sending is on and the
+recipients are allowed; the daily cap is counted when the message goes out. The `Date:` header is set at sending.
+
+- **Exactly once.** Before sending, the server takes a lock file (`O_EXCL`), so two processes with one state
+  directory never both send. The status is `sending` before the SMTP submission; if the process dies there,
+  the item becomes `uncertain` and is never retried (look in *Sent Messages*).
+- **Retries only when nothing went out:** login or connection refused, DNS failure: again every 5 minutes.
+  Refused by the guard (sending off, allow-list, daily cap) or by the server: `failed`.
+- **Late:** if the server was down at `send_at` and gets there more than `max_late_minutes` (default 180) later,
+  the message is held as `late`, not sent. Schedule it again if it should still go.
+- `send_draft` with `send_at` copies the draft and removes it from Drafts, so it cannot also be sent by hand;
+  later edits in Apple Mail are not picked up. `cancel_scheduled` puts any scheduled message back into Drafts.
+- With `[notify]` set up, each outcome (sent, failed, late, uncertain) is pushed to your phone.
+- Up to 60 days ahead. Finished items stay visible in `list_scheduled(include_finished=true)` for 30 days.
+- In local stdio mode the scheduler runs only while the MCP host (e.g. Claude Desktop) is open; a laptop that is
+  off at `send_at` gives `late`. Use remote mode on an always-on server for dependable timing.
+
+```toml
+[schedule]
+max_late_minutes = 180   # or ICLOUD_SCHEDULE_MAX_LATE_MINUTES
+```
 
 ## Setup
 
@@ -211,6 +242,11 @@ MIT
 发信工具在这种情况下会拒绝每一次调用（工具仍然列出，因为客户端连上后会一直沿用当时的工具列表）。开启后还有收件人白名单、每日上限和防重复发送。
 大附件（PDF 等）不要用 base64 塞进工具调用：用 `create_upload_url` 拿一次性上传链接，`curl -T 文件 链接` 上传，
 或用 `attach_from_url` 让服务器自己下载（私有 GitHub 文件需配置只读 token），再把返回的 `upload_id` 填进 `upload_ids`。
+
+**定时发送：** `send_message`、`send_reply`、`send_draft` 可以加 `send_at`（如 `2026-12-22T09:00`）和 `timezone`
+（如 `Europe/London`），按收件人当地时间发出。邮件在安排时就生成好，服务器到点自己发，不需要开着对话。
+每封只发一次；服务器停机超过 `max_late_minutes`（默认 180 分钟）才到点的邮件不发，标成 `late`。
+`list_scheduled` 看队列，`cancel_scheduled` 取消，并默认把邮件放回草稿箱。
 
 **快速上手（Windows）：**
 

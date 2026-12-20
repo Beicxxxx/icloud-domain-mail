@@ -88,6 +88,8 @@ REMOTE_TOOLS = frozenset(
         "create_upload_url",
         "attach_from_url",
         "list_uploads",
+        "list_scheduled",
+        "cancel_scheduled",
     }
 )
 ORGANIZE_TOOLS = frozenset({"move_message", "set_flags", "create_folder"})

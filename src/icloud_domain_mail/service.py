@@ -5,16 +5,20 @@ from __future__ import annotations
 import base64
 import binascii
 import mimetypes
+import smtplib
+import threading
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from email.message import Message
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
 from . import compose, mime, sandbox, secrets
+from . import scheduler as sched
 from .config import Settings
 from .cursors import CursorStore, check_consumer
-from .guard import SendLedger, bare
+from .guard import SendBlocked, SendLedger, bare
 from .imap import Fetched, ImapSession, MailError
 from .smtp import send_raw
 from .staging import StagingStore
@@ -137,6 +141,8 @@ class MailService:
         self.cursors = CursorStore(settings.state_dir)
         self.owner: Callable[[], str] = lambda: "local"
         self._staging: StagingStore | None = None
+        self.schedule = sched.ScheduleStore(settings.state_dir)
+        self._run_lock = threading.Lock()
 
     @property
     def staging(self) -> StagingStore:
@@ -175,6 +181,8 @@ class MailService:
             "attach_from_url": s.fetch_urls,
             "github_token_configured": bool(s.github_token_command or s.github_token_env),
             "max_attachment_mb": sandbox.MAX_ATTACHMENT_BYTES // (1024 * 1024),
+            "scheduled_sending": True,
+            "schedule_max_late_minutes": s.schedule_max_late_minutes,
         }
 
     def list_folders(self) -> list[dict[str, Any]]:
@@ -720,6 +728,282 @@ class MailService:
                 imap.delete_uid(uid)
                 result["draft_removed"] = draft_id
             return result
+
+    # -- scheduled sending ----------------------------------------------------
+    def schedule_message(
+        self,
+        *,
+        send_at: str,
+        timezone: str | None = None,
+        body: str,
+        to: list[str] | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        subject: str | None = None,
+        attachments: list[str] | None = None,
+        sender: str | None = None,
+        reply_to_id: str | None = None,
+        reply_all: bool = False,
+        quote: bool = True,
+        idempotency_key: str | None = None,
+        uploads: list[dict[str, Any]] | None = None,
+        upload_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Build the message now and store it for the background sender. Nothing is sent now."""
+        utc, zone = sched.parse_send_at(send_at, timezone)
+        with self.session() as imap:
+            snd, msg, recipients = self._compose(
+                imap,
+                to=to,
+                cc=cc,
+                bcc=bcc,
+                subject=subject,
+                body=body,
+                attachments=attachments,
+                sender=sender,
+                reply_to_id=reply_to_id,
+                reply_all=reply_all,
+                quote=quote,
+                for_draft=False,
+                uploads=uploads,
+                upload_ids=upload_ids,
+            )
+        self.ledger.check_policy(self.settings.send, recipients)
+        if "Bcc" in msg:
+            del msg["Bcc"]
+        meta = self._schedule_meta(msg, snd, recipients, list(bcc or []), utc, zone, idempotency_key)
+        meta.update(reply_to_id=reply_to_id, source="send_reply" if reply_to_id else "send_message")
+        return self._scheduled_result(self.schedule.add(mime.to_bytes(msg), meta))
+
+    def schedule_draft(
+        self, draft_id: str, send_at: str, timezone: str | None = None, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Copy a draft into the schedule and remove it from Drafts, so it cannot also be sent by hand."""
+        utc, zone = sched.parse_send_at(send_at, timezone)
+        with self.session() as imap:
+            folder, validity, uid = split_id(draft_id)
+            imap.check_identity(folder, validity, readonly=False)
+            msg = mime.parse(imap.fetch_message(uid).data)
+            snd = self.settings.sender_for(mime.header(msg, "From"))
+            bcc = [mime.header(msg, "Bcc")] if mime.header(msg, "Bcc") else []
+            recipients = bare([mime.header(msg, h) for h in ("To", "Cc", "Bcc") if mime.header(msg, h)])
+            self.ledger.check_policy(self.settings.send, recipients)
+            if "Bcc" in msg:
+                del msg["Bcc"]
+            key = idempotency_key or f"draft:{mime.header(msg, 'Message-ID')}"
+            meta = self._schedule_meta(msg, snd, recipients, bcc, utc, zone, key)
+            meta.update(source="send_draft", draft_id=draft_id)
+            item = self.schedule.add(mime.to_bytes(msg), meta)
+            if not item.get("duplicate"):
+                imap.check_identity(folder, validity, readonly=False)
+                imap.delete_uid(uid)
+        result = self._scheduled_result(item)
+        if not item.get("duplicate"):
+            result["draft_removed"] = draft_id
+            result["note"] = (
+                "The draft was copied into the schedule and removed from Drafts. Later edits in Apple Mail "
+                "would not be sent: cancel_scheduled puts it back into Drafts."
+            )
+        return result
+
+    @staticmethod
+    def _schedule_meta(msg, snd, recipients, bcc, utc, zone, key) -> dict[str, Any]:
+        def h(name: str) -> str | None:
+            value = mime.header(msg, name)
+            return value or None
+
+        send_at = utc.isoformat(timespec="seconds")
+        return {
+            "send_at": send_at,
+            "zone": zone,
+            "send_at_local": sched.local_view(send_at, zone),
+            "from": str(snd),
+            "envelope_from": snd.address,
+            "recipients": recipients,
+            "to": h("To"),
+            "cc": h("Cc"),
+            "bcc": bcc,
+            "subject": h("Subject"),
+            "message_id": h("Message-ID"),
+            "in_reply_to": h("In-Reply-To"),
+            "attachments": _attachment_names(msg),
+            "idempotency_key": key,
+        }
+
+    def _scheduled_result(self, item: dict[str, Any]) -> dict[str, Any]:
+        status = (
+            "already scheduled earlier with this idempotency_key; not scheduled again"
+            if item.get("duplicate")
+            else "scheduled; nothing has been sent yet"
+        )
+        return {
+            **sched.public(item),
+            "status": status,
+            "schedule_status": item.get("status"),
+            "how_to_cancel": f'cancel_scheduled(schedule_id="{item["id"]}")',
+            "late_rule": f"held, not sent, if the server is down at send_at and comes back more than "
+            f"{self.settings.schedule_max_late_minutes} minutes late",
+        }
+
+    def list_scheduled(self, include_finished: bool = False) -> dict[str, Any]:
+        items = [
+            sched.public(m) for m in self.schedule.all() if include_finished or m.get("status") not in sched.FINISHED
+        ]
+        return {"now": sched.local_view(sched._now().isoformat(), None), "count": len(items), "scheduled": items}
+
+    def cancel_scheduled(self, schedule_id: str, keep_as_draft: bool = True) -> dict[str, Any]:
+        store = self.schedule
+        with store._lock:
+            meta = store.get(schedule_id)
+            if meta.get("status") != sched.OPEN:
+                raise sched.ScheduleError(
+                    f"{schedule_id} is {meta.get('status')}; only messages still 'scheduled' can be cancelled"
+                )
+            if not store.claim(schedule_id):
+                raise sched.ScheduleError(f"{schedule_id} is being sent right now; see list_scheduled in a minute")
+            meta = store.update(schedule_id, status="cancelled")
+        result: dict[str, Any] = {**sched.public(meta), "status": "cancelled; it will not be sent"}
+        if keep_as_draft:
+            msg = mime.parse(store.raw(schedule_id))
+            if meta.get("bcc"):
+                msg["Bcc"] = ", ".join(meta["bcc"])
+            with self.session() as imap:
+                drafts = imap.folder_for_role("drafts")
+                new_uid = imap.append(drafts, "(\\Draft \\Seen)", mime.to_bytes(msg))
+                validity = imap.select(drafts)
+            result["draft_id"] = make_id(drafts, validity, new_uid) if new_uid else None
+            result["draft_folder"] = drafts
+        return result
+
+    def run_due_scheduled(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Send every scheduled message whose time has come. Returns the items that reached an end state."""
+        now = now or sched._now()
+        stamp = now.isoformat(timespec="seconds")
+        max_late = timedelta(minutes=self.settings.schedule_max_late_minutes)
+        store = self.schedule
+        done: list[dict[str, Any]] = []
+        with self._run_lock:
+            for meta in store.all():
+                sid, status = meta["id"], meta.get("status")
+                if status == "sending":
+                    if meta.get("updated_at", "") < (now - sched.STALE_SENDING).isoformat():
+                        done.append(
+                            store.update(
+                                sid,
+                                status="uncertain",
+                                error="the server stopped while sending; look in Sent Messages before sending again",
+                            )
+                        )
+                    continue
+                if status != sched.OPEN or meta["send_at"] > stamp or meta.get("next_try", "") > stamp:
+                    continue
+                if not store.claim(sid):
+                    claim = store.dir / f"{sid}.claim"
+                    try:
+                        stale = claim.stat().st_mtime < (now - sched.STALE_SENDING).timestamp()
+                    except OSError:
+                        stale = False
+                    if stale:
+                        done.append(
+                            store.update(sid, status="failed", error="interrupted before sending; nothing was sent")
+                        )
+                    continue
+                meta = store.get(sid)
+                if meta.get("status") != sched.OPEN:
+                    continue
+                if now - datetime.fromisoformat(meta["send_at"]) > max_late:
+                    done.append(
+                        store.update(
+                            sid,
+                            status="late",
+                            error=f"not sent: the server reached it {int((now - datetime.fromisoformat(meta['send_at'])).total_seconds() // 60)} "
+                            "minutes after send_at; schedule it again if it should still go",
+                        )
+                    )
+                    continue
+                meta = store.update(sid, status="sending", attempts=int(meta.get("attempts", 0)) + 1)
+                done.extend(self._deliver_scheduled(meta, now, max_late))
+            store.prune(now)
+        return done
+
+    def _deliver_scheduled(self, meta: dict[str, Any], now: datetime, max_late: timedelta) -> list[dict[str, Any]]:
+        store, sid = self.schedule, meta["id"]
+
+        def retry_or_fail(error: str) -> list[dict[str, Any]]:
+            next_try = now + timedelta(seconds=sched.RETRY_SECONDS)
+            if next_try - datetime.fromisoformat(meta["send_at"]) <= max_late:
+                store.update(sid, status=sched.OPEN, next_try=next_try.isoformat(timespec="seconds"), error=error)
+                store.release(sid)
+                return []
+            return [store.update(sid, status="failed", error=f"not sent: {error}")]
+
+        # Steps before the SMTP submission: a failure here proves nothing went out.
+        try:
+            password = secrets.get_password(self.settings)
+            previous = self.ledger.check(self.settings.send, meta["recipients"], meta.get("idempotency_key"))
+            msg = mime.parse(store.raw(sid))
+        except SendBlocked as e:
+            return [store.update(sid, status="failed", error=f"not sent: {e}")]
+        except Exception as e:  # noqa: BLE001 - nothing was submitted
+            return retry_or_fail(f"{type(e).__name__}: {e}")
+        if previous is not None:
+            return [
+                store.update(
+                    sid,
+                    status="sent",
+                    sent_at=previous.get("sent_at"),
+                    warning="already sent earlier with this idempotency_key; not sent again",
+                )
+            ]
+        if "Date" in msg:
+            msg.replace_header("Date", format_datetime(now.astimezone()))
+        else:
+            msg["Date"] = format_datetime(now.astimezone())
+        raw = mime.to_bytes(msg)
+        try:
+            refused = self._send_raw(self.settings, password, meta["envelope_from"], meta["recipients"], raw)
+        except sched.NOT_SUBMITTED as e:
+            return retry_or_fail(f"{type(e).__name__}: {e}")
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as e:
+            return [store.update(sid, status="failed", error=f"not sent, the server refused it: {e}")]
+        except Exception as e:  # noqa: BLE001 - the server may or may not have taken it
+            return [
+                store.update(
+                    sid,
+                    status="uncertain",
+                    error=f"{type(e).__name__}: {e}; look in Sent Messages and the recipient's reply before resending",
+                )
+            ]
+        sent_at = sched._now().isoformat(timespec="seconds")
+        self.ledger.record(
+            meta.get("idempotency_key"),
+            {
+                "status": "sent",
+                "sent_at": sent_at,
+                "subject": meta.get("subject"),
+                "message_id": meta.get("message_id"),
+            },
+        )
+        warning = None
+        if self.settings.save_sent_copy or meta.get("reply_to_id"):
+            try:
+                with self.session() as imap:
+                    if self.settings.save_sent_copy:
+                        imap.append(imap.folder_for_role("sent"), "(\\Seen)", raw)
+                    if meta.get("reply_to_id"):
+                        try:
+                            folder, validity, uid = split_id(meta["reply_to_id"])
+                            imap.check_identity(folder, validity, readonly=False)
+                            imap.store_flags(uid, ["\\Answered"], add=True)
+                        except Exception:  # noqa: BLE001 - cosmetic
+                            pass
+            except Exception as e:  # noqa: BLE001 - the mail is already out; never invite a retry
+                warning = f"sent, but saving a copy to Sent failed: {e}"
+        return [
+            store.update(
+                sid, status="sent", sent_at=sent_at, refused_recipients=refused or None, warning=warning, error=None
+            )
+        ]
 
     # -- organising -------------------------------------------------------
     def move(self, message_id: str, to_folder: str) -> dict[str, Any]:

@@ -88,6 +88,7 @@ class Settings:
     fetch_urls: bool = True  # attach_from_url: download public https files
     github_token_command: str | None = None  # read token for private GitHub files (attach_from_url)
     github_token_env: str | None = None
+    schedule_max_late_minutes: int = 180  # a scheduled send later than this (server was down) is held, not sent
 
     @property
     def default_sender(self) -> Sender:
@@ -185,6 +186,16 @@ def load_settings(path: Path | None = None) -> Settings:
     server = data.get("server", {})
     state_dir = data.get("state_dir")
 
+    schedule = data.get("schedule", {})
+    max_late = schedule.get("max_late_minutes", 180)
+    if os.environ.get("ICLOUD_SCHEDULE_MAX_LATE_MINUTES"):
+        try:
+            max_late = int(os.environ["ICLOUD_SCHEDULE_MAX_LATE_MINUTES"])
+        except ValueError as e:
+            raise ConfigError("ICLOUD_SCHEDULE_MAX_LATE_MINUTES must be a whole number") from e
+    if not isinstance(max_late, int) or isinstance(max_late, bool) or max_late < 1:
+        raise ConfigError("schedule.max_late_minutes must be a whole number of minutes, at least 1")
+
     return Settings(
         login=login.strip(),
         senders=senders,
@@ -204,4 +215,5 @@ def load_settings(path: Path | None = None) -> Settings:
         fetch_urls=fetch_urls,
         github_token_command=str(gh_cmd) if gh_cmd else None,
         github_token_env=str(gh_env) if gh_env else None,
+        schedule_max_late_minutes=max_late,
     )

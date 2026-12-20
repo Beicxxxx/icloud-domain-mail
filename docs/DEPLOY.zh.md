@@ -140,6 +140,25 @@ fly ssh console -C "icloud-domain-mail notify-test"
 就能建一个定时任务。推送（第 9 步）和 Claude 的检查各记各的位置，互不影响。
 这个工具会在服务器上记一个位置，所以在连接器的工具设置里把它设成「始终允许」，定时任务才能自己跑。
 
+## 11. 定时发送（需要第 8 步的发信已打开）
+
+`send_message`、`send_reply`、`send_draft` 多了两个参数：`send_at`（发送时间，例如 `2026-12-22T09:00`）
+和 `timezone`（时区，例如 `Europe/London`、`Asia/Shanghai`）。邮件在安排时就生成好（收件人、回复线索、
+引用原文、附件），存在服务器的 `/data/scheduled/` 里，服务器到点自己发出，不需要开着任何对话。
+
+- 看队列：`list_scheduled`；取消：`cancel_scheduled`，默认把邮件放回草稿箱。
+- 每封只发一次。发送过程中服务器中断的邮件标成 `uncertain`，不会自动重发，要去「已发送」里看。
+- 服务器停机，到点后超过 180 分钟才恢复的邮件不发，标成 `late`。改这个时长：在 Fly 的 Secrets 里加
+  `ICLOUD_SCHEDULE_MAX_LATE_MINUTES`。
+- 打开了第 9 步的推送时，每封定时邮件发出、失败或被搁置，手机都会收到一条通知。
+
+**更新到带定时发送的版本：** 在仓库目录里拉取最新代码后运行
+```
+fly deploy
+```
+部署时机器会重启一次，已经排好的定时邮件存在存储卷里，重启后照常发。部署完在 Claude 里断开再重连一次连接器，
+才会看到新参数和 `list_scheduled`、`cancel_scheduled` 两个工具。
+
 ## 安全说明
 
 - App 专用密码和口令只放在 Fly 的密钥里，不在代码、镜像或配置文件里。
